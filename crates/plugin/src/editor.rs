@@ -43,11 +43,11 @@ const BTN_NEUTRAL: Color32 = Color32::from_rgb(0x35, 0x40, 0x4a);
 const BTN_DISABLED_FG: Color32 = Color32::from_rgb(0x6f, 0x7c, 0x87);
 const ACCENT_ORANGE: Color32 = Color32::from_rgb(0xff, 0x9b, 0x3d);
 const TOGGLE_ON_FG: Color32 = Color32::from_rgb(0xff, 0xb0, 0x66);
-const TRIM_START_MARKER: Color32 = Color32::from_rgb(0x7d, 0xdc, 0x8a);
-const TRIM_START_BTN: Color32 = Color32::from_rgb(0x8f, 0xe3, 0xa0);
-const TRIM_END_MARKER: Color32 = Color32::from_rgb(0xff, 0x7a, 0x7a);
-const TRIM_END_BTN: Color32 = Color32::from_rgb(0xff, 0x9a, 0x9a);
-const CLEAR_HOVER_FG: Color32 = Color32::from_rgb(0xff, 0x9a, 0x9a);
+const TRIM_START_MARKER: Color32 = Color32::WHITE;
+const TRIM_START_BTN: Color32 = Color32::WHITE;
+const TRIM_END_MARKER: Color32 = Color32::from_rgb(0xff, 0x3b, 0x3b);
+const TRIM_END_BTN: Color32 = Color32::from_rgb(0xff, 0x3b, 0x3b);
+const CLEAR_HOVER_FG: Color32 = Color32::from_rgb(0xff, 0x3b, 0x3b);
 const MUTE_ACTIVE: Color32 = Color32::from_rgb(0xe0, 0x5a, 0x5a);
 const TOOLTIP_BG: Color32 = Color32::from_rgb(0x0b, 0x0d, 0x0f);
 const ERROR_BANNER_BG: Color32 = Color32::from_rgb(0x5a, 0x18, 0x18);
@@ -101,11 +101,11 @@ struct ControlMetrics {
 impl ControlMetrics {
     fn for_size(width: f32, height: f32) -> Self {
         let height_pad = (height * 0.058).clamp(8.0, 36.0);
-        let mut metrics = if width >= 580.0 {
+        let mut metrics = if width >= 540.0 {
             Self {
                 pad_x: 16.0,
                 pad_bottom: height_pad,
-                btn: 38.0,
+                btn: 34.0,
                 pill_pad: 3.0,
                 pill_btn_gap: 2.0,
                 sep_margin: 4.0,
@@ -114,56 +114,34 @@ impl ControlMetrics {
                 seek_row_h: 20.0,
                 show_side_buttons: true,
                 show_side_times: true,
-                side_time_font: 14.5,
-                center_time_font: 19.5,
-                center_time_pad_x: 12.0,
-                knob_arc_r: 13.8,
-                knob_stroke: 2.6,
-                header_h: 48.0,
-                show_specs: true,
-                show_clear_text: true,
-            }
-        } else if width >= 520.0 {
-            Self {
-                pad_x: 14.0,
-                pad_bottom: height_pad.min(28.0),
-                btn: 32.0,
-                pill_pad: 3.0,
-                pill_btn_gap: 2.0,
-                sep_margin: 3.0,
-                sep_h: 18.0,
-                row_gap_y: 10.0,
-                seek_row_h: 18.0,
-                show_side_buttons: true,
-                show_side_times: true,
-                side_time_font: 12.5,
-                center_time_font: 16.0,
-                center_time_pad_x: 9.0,
-                knob_arc_r: 11.6,
-                knob_stroke: 2.2,
-                header_h: 40.0,
+                side_time_font: 14.0,
+                center_time_font: 18.0,
+                center_time_pad_x: 10.0,
+                knob_arc_r: 12.2,
+                knob_stroke: 2.4,
+                header_h: 44.0,
                 show_specs: true,
                 show_clear_text: true,
             }
         } else if width >= 340.0 {
             Self {
-                pad_x: 12.0,
+                pad_x: 10.0,
                 pad_bottom: height_pad.min(22.0),
-                btn: 30.0,
+                btn: 34.0,
                 pill_pad: 3.0,
-                pill_btn_gap: 2.0,
-                sep_margin: 3.0,
-                sep_h: 16.0,
-                row_gap_y: 8.0,
+                pill_btn_gap: 1.5,
+                sep_margin: 2.5,
+                sep_h: 18.0,
+                row_gap_y: 9.0,
                 seek_row_h: 18.0,
                 show_side_buttons: true,
                 show_side_times: false,
-                side_time_font: 12.0,
-                center_time_font: 15.0,
-                center_time_pad_x: 8.0,
-                knob_arc_r: 10.8,
-                knob_stroke: 2.1,
-                header_h: 36.0,
+                side_time_font: 12.5,
+                center_time_font: if width >= 430.0 { 16.5 } else { 14.5 },
+                center_time_pad_x: if width >= 430.0 { 8.0 } else { 5.0 },
+                knob_arc_r: 12.2,
+                knob_stroke: 2.4,
+                header_h: 38.0,
                 show_specs: false,
                 show_clear_text: width >= 360.0,
             }
@@ -192,24 +170,17 @@ impl ControlMetrics {
         };
 
         if height < 210.0 {
-            metrics.pad_bottom = metrics.pad_bottom.min(8.0);
-            metrics.row_gap_y = metrics.row_gap_y.min(6.0);
-            if height < 180.0 && metrics.btn > 28.0 {
-                metrics.btn = 28.0;
-                metrics.pill_pad = 2.0;
-                metrics.sep_h = 15.0;
-                metrics.seek_row_h = 16.0;
-                metrics.knob_arc_r = 10.2;
-                metrics.knob_stroke = 2.0;
-                metrics.header_h = 34.0;
-            }
+            metrics.pad_bottom = metrics.pad_bottom.min(6.0);
+            metrics.row_gap_y = metrics.row_gap_y.min(5.0);
+            metrics.seek_row_h = metrics.seek_row_h.min(14.0);
+            metrics.header_h = metrics.header_h.min(32.0);
         }
         metrics
     }
 
     #[inline]
     fn icon_scale(&self) -> f32 {
-        (self.btn / 38.0) * 0.94
+        if self.btn >= 34.0 { 0.85 } else { 0.65 }
     }
 
     #[inline]
@@ -713,7 +684,7 @@ impl VideoPlayerApp {
                 paint_trash_icon(
                     ui,
                     pos2(clear_rect.left() + 14.0, clear_rect.center().y),
-                    1.0,
+                    metrics.icon_scale(),
                     fg,
                 );
                 ui.painter().text(
@@ -724,7 +695,7 @@ impl VideoPlayerApp {
                     fg,
                 );
             } else {
-                paint_trash_icon(ui, clear_rect.center(), 0.9, fg);
+                paint_trash_icon(ui, clear_rect.center(), metrics.icon_scale(), fg);
             }
             if resp.clicked() {
                 self.scrubbing = false;
@@ -1316,7 +1287,7 @@ impl VideoPlayerApp {
             } else {
                 28.0_f32.min(available_side_w)
             };
-            let tb_icon_scale = (btn / 38.0).clamp(0.74, 1.0);
+            let tb_icon_scale = metrics.icon_scale();
 
             let start_btn_rect =
                 Rect::from_min_size(pos2(inner_left, row3_y), Vec2::new(side_btn_w, pill_h));
@@ -1914,12 +1885,6 @@ impl VideoPlayerApp {
                 Stroke::new(arc_stroke, with_alpha(active_arc, alpha)),
             );
         }
-
-        let dir = Vec2::new(value_angle.cos(), value_angle.sin());
-        let dot_col = if muted { BTN_DISABLED_FG } else { TEXT_PRIMARY };
-        let dot_r = (3.5 * metrics.icon_scale()).max(2.2);
-        ui.painter()
-            .circle_filled(c + dir * arc_r, dot_r, with_alpha(dot_col, alpha));
     }
 }
 
@@ -2612,19 +2577,24 @@ mod tests {
 
     #[test]
     fn control_metrics_fit_vertical_and_responsive_tiers() {
-        for &(w, h, exp_side_btns, exp_side_times) in &[
-            (1024.0_f32, 620.0_f32, true, true),
-            (580.0, 400.0, true, true),
-            (520.0, 320.0, true, true),
-            (480.0, 300.0, true, false),
-            (340.0, 240.0, true, false),
-            (320.0, 200.0, false, false),
-            (240.0, 150.0, false, false),
-            (600.0, 150.0, true, true),
+        for &(w, h, exp_side_btns, exp_side_times, exp_scale) in &[
+            (1024.0_f32, 620.0_f32, true, true, 0.85_f32),
+            (580.0, 400.0, true, true, 0.85),
+            (540.0, 320.0, true, true, 0.85),
+            (480.0, 300.0, true, false, 0.85),
+            (340.0, 240.0, true, false, 0.85),
+            (320.0, 200.0, false, false, 0.65),
+            (240.0, 150.0, false, false, 0.65),
+            (600.0, 150.0, true, true, 0.85),
         ] {
             let m = ControlMetrics::for_size(w, h);
             assert_eq!(m.show_side_buttons, exp_side_btns, "{w}x{h} side buttons");
             assert_eq!(m.show_side_times, exp_side_times, "{w}x{h} side times");
+            assert!(
+                (m.icon_scale() - exp_scale).abs() < 1e-5,
+                "{w}x{h} icon_scale={} != {exp_scale}",
+                m.icon_scale()
+            );
             assert!(
                 m.bottom_content_height() + m.header_h <= h,
                 "{w}x{h} overflows vertically: bottom={} + header={}",
