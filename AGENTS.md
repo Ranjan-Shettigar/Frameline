@@ -114,9 +114,10 @@ Agents frequently hallucinate legacy `nih-plug` APIs. Follow these verified `nic
 - `C:\ffmpeg\bin\ffmpeg.exe` on this machine is a **GPL static CLI build** without headers or DLLs. **Do NOT set `FFMPEG_DIR=C:\ffmpeg` and do NOT link or bundle anything from `C:\ffmpeg`.**
   - `C:\ffmpeg\bin\ffmpeg.exe` may only be invoked by out-of-process integration tests to generate deterministic temporary `.mp4` fixtures in `std::env::temp_dir()`.
 - Required local setup before compiling `media-engine` / `plugin`:
-  1. **LGPL FFmpeg Shared Dev SDK:** Download and extract a prebuilt Windows x64 LGPL shared SDK (e.g., BtbN `ffmpeg-n7.1-latest-win64-lgpl-shared.zip` containing `include/`, `lib/*.lib`, `bin/*.dll`, and `LICENSE.txt`) to e.g. `C:\dev\ffmpeg-lgpl-shared`.
-  2. **LLVM / libclang:** Install LLVM (for `bindgen` used by `ffmpeg-sys-next`) and ensure `libclang.dll` is present.
-  3. **Environment Variables:**
+  1. **LGPL FFmpeg Shared Dev SDK:** Download and extract a prebuilt Windows x64 LGPL shared SDK (e.g., BtbN `ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip` containing `include/`, `lib/*.def`, `bin/*.dll`, and `LICENSE.txt`) to e.g. `C:\dev\ffmpeg-lgpl-shared`.
+  2. **MSVC Short-Import Libraries (`lib\x64\`):** BtbN's top-level `lib\*.lib` files are GNU `dlltool` COFF archives that MSVC `link.exe` cannot `/DELAYLOAD`. Generate MSVC short-import `.lib`s into `%FFMPEG_DIR%\lib\x64\` using VS `lib.exe /NOLOGO /MACHINE:X64 /DEF:<name>-<ver>.def /OUT:lib\x64\<base>.lib` for `avutil`, `swresample`, `swscale`, `avcodec`, and `avformat` (`ffmpeg-sys-next` checks `lib/x64` before `lib`).
+  3. **LLVM / libclang:** Install LLVM (for `bindgen` used by `ffmpeg-sys-next`) and ensure `libclang.dll` is present.
+  4. **Environment Variables:**
      - `FFMPEG_DIR=C:\dev\ffmpeg-lgpl-shared`
      - `LIBCLANG_PATH=C:\Program Files\LLVM\bin`
 

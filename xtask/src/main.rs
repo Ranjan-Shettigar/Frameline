@@ -1,0 +1,261 @@
+use anyhow::{Context, bail};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const REQUIRED_PREFIXES: &[&str] = &[
+    "avutil-",
+    "swresample-",
+    "swscale-",
+    "avcodec-",
+    "avformat-",
+];
+const BANNED_GPL_SUBSTRINGS: &[&str] = &["x264", "x265", "xvid", "gpl"];
+
+const PLUGIN_PACKAGE: &str = "video-player-vst3";
+const STANDALONE_BIN_EXE: &str = "video-player-standalone.exe";
+const BUNDLED_STANDALONE_EXE: &str = "Video Player.exe";
+
+fn main() -> nice_plug_xtask::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let is_bundle = args.first().map(String::as_str) == Some("bundle");
+
+    nice_plug_xtask::main_with_args("cargo xtask", args.clone())?;
+
+    if is_bundle {
+        #[cfg(target_os = "windows")]
+        bundle_windows_lgpl_ffmpeg(&args)?;
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn parse_bundle_options(args: &[String]) -> (bool, &str, Option<&str>) {
+    let mut profile_dir = "debug";
+    let mut target_triple: Option<&str> = None;
+    let mut has_explicit_package_flag = false;
+    let mut bundles_plugin = false;
+
+    let mut i = 1_usize; // skip leading "bundle"
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "-p" | "--package" => {
+                has_explicit_package_flag = true;
+                if let Some(pkg) = args.get(i + 1) {
+                    if pkg == PLUGIN_PACKAGE {
+                        bundles_plugin = true;
+                    }
+                    i += 1;
+                }
+            }
+            a if a.starts_with("--package=") => {
+                has_explicit_package_flag = true;
+                if a.strip_prefix("--package=") == Some(PLUGIN_PACKAGE) {
+                    bundles_plugin = true;
+                }
+            }
+            "--release" => profile_dir = "release",
+            "--profile" => {
+                if let Some(val) = args.get(i + 1) {
+                    profile_dir = if val == "dev" { "debug" } else { val.as_str() };
+                    i += 1;
+                }
+            }
+            a if a.starts_with("--profile=") => {
+                if let Some(val) = a.strip_prefix("--profile=") {
+                    profile_dir = if val == "dev" { "debug" } else { val };
+                }
+            }
+            "--target" => {
+                if let Some(val) = args.get(i + 1) {
+                    target_triple = Some(val.as_str());
+                    i += 1;
+                }
+            }
+            a if a.starts_with("--target=") => {
+                target_triple = a.strip_prefix("--target=");
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if !has_explicit_package_flag {
+        bundles_plugin = args.get(1).map(String::as_str) == Some(PLUGIN_PACKAGE);
+    }
+
+    (bundles_plugin, profile_dir, target_triple)
+}
+
+#[cfg(target_os = "windows")]
+fn bundle_windows_lgpl_ffmpeg(args: &[String]) -> anyhow::Result<()> {
+    let ffmpeg_dir = std::env::var_os("FFMPEG_DIR")
+        .context("FFMPEG_DIR must be set when bundling on Windows")?;
+    let ffmpeg_root = PathBuf::from(ffmpeg_dir);
+    let bin_dir = ffmpeg_root.join("bin");
+    let license_src = ffmpeg_root.join("LICENSE.txt");
+
+    if !license_src.is_file() {
+        bail!(
+            "Missing FFmpeg LGPL license file at {}",
+            license_src.display()
+        );
+    }
+
+    let dll_paths = collect_lgpl_dlls(&bin_dir)?;
+
+    let bundled_root = Path::new("target").join("bundled");
+    if !bundled_root.is_dir() {
+        bail!(
+            "Expected bundle directory {} does not exist",
+            bundled_root.display()
+        );
+    }
+
+    // Abort if any banned GPL DLL slipped into target/bundled.
+    audit_no_gpl_dlls(&bundled_root)?;
+
+    let (bundles_plugin, profile_dir, target_triple) = parse_bundle_options(args);
+    if bundles_plugin {
+        let mut src_exe = PathBuf::from("target");
+        if let Some(triple) = target_triple {
+            src_exe.push(triple);
+        }
+        src_exe.push(profile_dir);
+        src_exe.push(STANDALONE_BIN_EXE);
+        if src_exe.is_file() {
+            let dst_exe = bundled_root.join(BUNDLED_STANDALONE_EXE);
+            fs::copy(&src_exe, &dst_exe).with_context(|| {
+                format!(
+                    "Failed copying standalone binary {} to {}",
+                    src_exe.display(),
+                    dst_exe.display()
+                )
+            })?;
+            eprintln!("Bundled standalone executable into '{}'", dst_exe.display());
+        }
+    }
+
+    let vst3_arch_dir = bundled_root
+        .join("Video Player.vst3")
+        .join("Contents")
+        .join("x86_64-win");
+    if vst3_arch_dir.is_dir() {
+        copy_lgpl_artifacts(&dll_paths, &license_src, &vst3_arch_dir)?;
+    }
+
+    let has_clap_or_exe = bundled_root.join("Video Player.clap").is_file()
+        || bundled_root.join(BUNDLED_STANDALONE_EXE).is_file();
+    if has_clap_or_exe {
+        copy_lgpl_artifacts(&dll_paths, &license_src, &bundled_root)?;
+    }
+
+    audit_no_gpl_dlls(&bundled_root)?;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn collect_lgpl_dlls(bin_dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let entries = fs::read_dir(bin_dir)
+        .with_context(|| format!("Failed to read FFmpeg bin directory {}", bin_dir.display()))?;
+
+    let mut all_dlls = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+        {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            check_not_gpl(&name, bin_dir)?;
+            all_dlls.push(path);
+        }
+    }
+
+    let mut matched = Vec::with_capacity(REQUIRED_PREFIXES.len());
+    for prefix in REQUIRED_PREFIXES {
+        let found = all_dlls
+            .iter()
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().starts_with(prefix))
+            })
+            .with_context(|| {
+                format!(
+                    "Missing required LGPL FFmpeg DLL matching '{prefix}*.dll' in {}",
+                    bin_dir.display()
+                )
+            })?;
+        matched.push(found.clone());
+    }
+    Ok(matched)
+}
+
+#[cfg(target_os = "windows")]
+fn copy_lgpl_artifacts(
+    dll_paths: &[PathBuf],
+    license_src: &Path,
+    dest_dir: &Path,
+) -> anyhow::Result<()> {
+    for src in dll_paths {
+        let file_name = src.file_name().context("DLL path missing file name")?;
+        let dst = dest_dir.join(file_name);
+        fs::copy(src, &dst)
+            .with_context(|| format!("Failed copying {} to {}", src.display(), dst.display()))?;
+    }
+
+    let license_dst = dest_dir.join("FFMPEG-LGPL-LICENSE.txt");
+    fs::copy(license_src, &license_dst).with_context(|| {
+        format!(
+            "Failed copying {} to {}",
+            license_src.display(),
+            license_dst.display()
+        )
+    })?;
+
+    eprintln!(
+        "Bundled {} LGPL FFmpeg DLLs + FFMPEG-LGPL-LICENSE.txt into '{}'",
+        dll_paths.len(),
+        dest_dir.display()
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn audit_no_gpl_dlls(dir: &Path) -> anyhow::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            audit_no_gpl_dlls(&path)?;
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+        {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            check_not_gpl(&name, dir)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn check_not_gpl(dll_name: &str, dir: &Path) -> anyhow::Result<()> {
+    let lower = dll_name.to_ascii_lowercase();
+    for banned in BANNED_GPL_SUBSTRINGS {
+        if lower.contains(banned) {
+            bail!(
+                "Refusing GPL-licensed DLL '{}' in '{}' (matched '{}')",
+                dll_name,
+                dir.display(),
+                banned
+            );
+        }
+    }
+    Ok(())
+}

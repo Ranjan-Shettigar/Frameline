@@ -240,18 +240,28 @@ flowchart LR
 ## 4. Windows LGPL FFmpeg Setup & Bundling Specification
 
 ### 4.1 Developer Machine Prerequisites (Windows x64)
-1. Download a **prebuilt Windows LGPL shared SDK** (must contain `include/`, `lib/*.lib`, `bin/*.dll`, and `LICENSE.txt` — e.g., BtbN `ffmpeg-n7.1-latest-win64-lgpl-shared.zip`, **not** `-gpl-`).
+1. Download a **prebuilt Windows LGPL shared SDK** (must contain `include/`, `lib/*.def`, `bin/*.dll`, and `LICENSE.txt` — e.g., BtbN `ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip`, **not** `-gpl-`).
 2. Extract to `C:\dev\ffmpeg-lgpl-shared` (or another stable path without spaces if preferred).
-3. Install **LLVM** (e.g., via `winget install LLVM.LLVM` or official installer) so `libclang.dll` is available for `bindgen` (`ffmpeg-sys-next`).
-4. Set environment variables (either system-wide or in the build PowerShell session):
+3. Generate MSVC short-import `.lib` files into `C:\dev\ffmpeg-lgpl-shared\lib\x64\` using VS `lib.exe` (because BtbN's top-level `lib\*.lib` files are GNU `dlltool` COFF archives that MSVC `link.exe` ignores with `LNK4199` on `/DELAYLOAD`, while `ffmpeg-sys-next` automatically searches `lib/x64` before `lib`):
+   ```powershell
+   New-Item -ItemType Directory -Path "$env:FFMPEG_DIR\lib\x64" -Force | Out-Null
+   # Run from VS x64 Native Tools or invoke VS lib.exe directly:
+   lib.exe /NOLOGO /MACHINE:X64 /DEF:"$env:FFMPEG_DIR\lib\avutil-61.def"     /OUT:"$env:FFMPEG_DIR\lib\x64\avutil.lib"
+   lib.exe /NOLOGO /MACHINE:X64 /DEF:"$env:FFMPEG_DIR\lib\swresample-7.def" /OUT:"$env:FFMPEG_DIR\lib\x64\swresample.lib"
+   lib.exe /NOLOGO /MACHINE:X64 /DEF:"$env:FFMPEG_DIR\lib\swscale-10.def"    /OUT:"$env:FFMPEG_DIR\lib\x64\swscale.lib"
+   lib.exe /NOLOGO /MACHINE:X64 /DEF:"$env:FFMPEG_DIR\lib\avcodec-63.def"    /OUT:"$env:FFMPEG_DIR\lib\x64\avcodec.lib"
+   lib.exe /NOLOGO /MACHINE:X64 /DEF:"$env:FFMPEG_DIR\lib\avformat-63.def"   /OUT:"$env:FFMPEG_DIR\lib\x64\avformat.lib"
+   ```
+4. Install **LLVM** (e.g., via `winget install LLVM.LLVM` or official installer) so `libclang.dll` is available for `bindgen` (`ffmpeg-sys-next`).
+5. Set environment variables (either system-wide or in the build PowerShell session):
    ```powershell
    $env:FFMPEG_DIR = "C:\dev\ffmpeg-lgpl-shared"
    $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
    ```
-5. Verify before compiling:
+6. Verify before compiling:
    ```powershell
    Test-Path "$env:FFMPEG_DIR\include\libavcodec\avcodec.h"
-   Test-Path "$env:FFMPEG_DIR\lib\avcodec.lib"
+   Test-Path "$env:FFMPEG_DIR\lib\x64\avcodec.lib"
    Get-ChildItem "$env:FFMPEG_DIR\bin\*.dll" | Select-Object Name
    Test-Path "$env:LIBCLANG_PATH\libclang.dll"
    ```

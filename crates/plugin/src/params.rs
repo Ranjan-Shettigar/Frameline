@@ -1,0 +1,267 @@
+//! Automatable plugin parameters and persisted DAW project state.
+
+use nice_plug::params::persist::PersistentField;
+use nice_plug::prelude::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+use video_player_sync::PlaybackMode;
+
+/// Minimum allowed logical editor width in pixels.
+pub const MIN_EDITOR_WIDTH: f32 = 360.0;
+/// Maximum allowed logical editor width in pixels.
+pub const MAX_EDITOR_WIDTH: f32 = 3840.0;
+/// Minimum allowed logical editor height in pixels.
+pub const MIN_EDITOR_HEIGHT: f32 = 240.0;
+/// Maximum allowed logical editor height in pixels.
+pub const MAX_EDITOR_HEIGHT: f32 = 2160.0;
+
+/// Default logical editor width when no persisted editor size exists.
+pub const DEFAULT_EDITOR_WIDTH: f32 = 720.0;
+/// Default logical editor height when no persisted editor size exists.
+pub const DEFAULT_EDITOR_HEIGHT: f32 = 460.0;
+
+/// Sanitizes non-finite or out-of-range persisted editor dimensions into valid bounds.
+pub fn sanitize_editor_size(width: f32, height: f32) -> (f32, f32) {
+    let w = if width.is_finite() {
+        width
+    } else {
+        DEFAULT_EDITOR_WIDTH
+    }
+    .clamp(MIN_EDITOR_WIDTH, MAX_EDITOR_WIDTH);
+    let h = if height.is_finite() {
+        height
+    } else {
+        DEFAULT_EDITOR_HEIGHT
+    }
+    .clamp(MIN_EDITOR_HEIGHT, MAX_EDITOR_HEIGHT);
+    (w, h)
+}
+
+/// Persisted video file path tracking DAW `setState` restore generations separately from UI edits.
+pub struct PersistedVideoPath {
+    path: parking_lot::RwLock<Option<String>>,
+    restore_gen: AtomicU64,
+}
+
+impl PersistedVideoPath {
+    /// Creates an empty persisted video path at restore generation `0`.
+    pub fn new() -> Self {
+        Self {
+            path: parking_lot::RwLock::new(None),
+            restore_gen: AtomicU64::new(0),
+        }
+    }
+
+    /// Returns a clone of the current persisted path (non-RT).
+    pub fn get(&self) -> Option<String> {
+        self.path.read().clone()
+    }
+
+    /// Updates the stored path from local UI actions without bumping `restore_gen`.
+    pub fn set_local(&self, value: Option<String>) {
+        *self.path.write() = value;
+    }
+
+    /// Returns the monotonic DAW restore generation counter (RT-safe).
+    #[inline]
+    pub fn restore_gen(&self) -> u64 {
+        self.restore_gen.load(Ordering::Acquire)
+    }
+}
+
+impl Default for PersistedVideoPath {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<'a> PersistentField<'a, Option<String>> for PersistedVideoPath {
+    fn set(&self, new_value: Option<String>) {
+        *self.path.write() = new_value;
+        self.restore_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn map<F, R>(&self, f: F) -> R
+    where
+        F: Fn(&Option<String>) -> R,
+    {
+        let guard = self.path.read();
+        f(&guard)
+    }
+}
+
+/// Persisted logical editor dimensions tracking DAW `setState` restore generations.
+pub struct PersistedEditorSize {
+    size: parking_lot::Mutex<(f32, f32)>,
+    restore_gen: AtomicU64,
+}
+
+impl PersistedEditorSize {
+    /// Creates a persisted editor size clamped to valid bounds at restore generation `0`.
+    pub fn new(width: f32, height: f32) -> Self {
+        Self {
+            size: parking_lot::Mutex::new(sanitize_editor_size(width, height)),
+            restore_gen: AtomicU64::new(0),
+        }
+    }
+
+    /// Returns the current sanitized logical `(width, height)`.
+    pub fn get(&self) -> (f32, f32) {
+        *self.size.lock()
+    }
+
+    /// Updates the size from local UI resize events without bumping `restore_gen`.
+    pub fn set_local(&self, width: f32, height: f32) {
+        *self.size.lock() = sanitize_editor_size(width, height);
+    }
+
+    /// Returns the monotonic DAW restore generation counter.
+    #[inline]
+    pub fn restore_gen(&self) -> u64 {
+        self.restore_gen.load(Ordering::Acquire)
+    }
+}
+
+impl Default for PersistedEditorSize {
+    fn default() -> Self {
+        Self::new(DEFAULT_EDITOR_WIDTH, DEFAULT_EDITOR_HEIGHT)
+    }
+}
+
+impl<'a> PersistentField<'a, (f32, f32)> for PersistedEditorSize {
+    fn set(&self, new_value: (f32, f32)) {
+        *self.size.lock() = sanitize_editor_size(new_value.0, new_value.1);
+        self.restore_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn map<F, R>(&self, f: F) -> R
+    where
+        F: Fn(&(f32, f32)) -> R,
+    {
+        let guard = self.size.lock();
+        f(&guard)
+    }
+}
+
+/// Parameter-friendly enum mirroring [`PlaybackMode`] for host automation and state persistence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Enum)]
+pub enum PlaybackModeParam {
+    /// Lock video and audio to the DAW timeline transport.
+    #[default]
+    #[id = "daw-sync"]
+    #[name = "DAW Sync"]
+    DawSync,
+    /// Detach from DAW transport for manual playback and scrubbing inside the plugin UI.
+    #[id = "free-play"]
+    #[name = "Free-Play"]
+    FreePlay,
+}
+
+impl From<PlaybackModeParam> for PlaybackMode {
+    fn from(value: PlaybackModeParam) -> Self {
+        match value {
+            PlaybackModeParam::DawSync => PlaybackMode::DawSync,
+            PlaybackModeParam::FreePlay => PlaybackMode::FreePlay,
+        }
+    }
+}
+
+impl From<PlaybackMode> for PlaybackModeParam {
+    fn from(value: PlaybackMode) -> Self {
+        match value {
+            PlaybackMode::DawSync => PlaybackModeParam::DawSync,
+            PlaybackMode::FreePlay => PlaybackModeParam::FreePlay,
+        }
+    }
+}
+
+/// Plugin parameters and non-automatable project state persisted by the DAW.
+#[derive(Params)]
+pub struct VideoPlayerParams {
+    /// Selects DAW Timeline Sync vs. manual Free-Play mode.
+    #[id = "mode"]
+    pub mode: EnumParam<PlaybackModeParam>,
+
+    /// Output level applied to decoded embedded video audio (`-60.0` to `+12.0` dB).
+    #[id = "video_gain"]
+    pub video_gain_db: FloatParam,
+
+    /// Mutes embedded video audio output cleanly when `true`.
+    #[id = "video_mute"]
+    pub video_mute: BoolParam,
+
+    /// Last opened video file path persisted across DAW project save/reload.
+    #[persist = "video_path"]
+    pub video_path: PersistedVideoPath,
+
+    /// Last editor logical size persisted across DAW project save/reload.
+    #[persist = "editor_size"]
+    pub editor_size: PersistedEditorSize,
+}
+
+impl Default for VideoPlayerParams {
+    fn default() -> Self {
+        Self {
+            mode: EnumParam::new("Playback Mode", PlaybackModeParam::DawSync),
+            video_gain_db: FloatParam::new(
+                "Video Gain",
+                0.0,
+                FloatRange::Linear {
+                    min: -60.0,
+                    max: 12.0,
+                },
+            )
+            .with_smoother(SmoothingStyle::Linear(10.0))
+            .with_unit(" dB")
+            .with_value_to_string(formatters::v2s_f32_rounded(1)),
+            video_mute: BoolParam::new("Video Mute", false),
+            video_path: PersistedVideoPath::new(),
+            editor_size: PersistedEditorSize::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persisted_fields_roundtrip_track_restore_gen_and_clamp_bounds() {
+        let src = VideoPlayerParams::default();
+        src.video_path
+            .set_local(Some("C:\\clips\\sample.mp4".to_string()));
+        src.editor_size.set_local(1280.0, 800.0);
+
+        // Local UI edits must not bump restore_gen.
+        assert_eq!(src.video_path.restore_gen(), 0);
+        assert_eq!(src.editor_size.restore_gen(), 0);
+
+        let serialized = src.serialize_fields();
+        assert_eq!(
+            serialized.get("video_path").map(String::as_str),
+            Some("\"C:\\\\clips\\\\sample.mp4\"")
+        );
+        assert_eq!(
+            serialized.get("editor_size").map(String::as_str),
+            Some("[1280.0,800.0]")
+        );
+
+        let dst = VideoPlayerParams::default();
+        dst.deserialize_fields(&serialized);
+        assert_eq!(dst.video_path.restore_gen(), 1);
+        assert_eq!(dst.editor_size.restore_gen(), 1);
+        assert_eq!(
+            dst.video_path.get().as_deref(),
+            Some("C:\\clips\\sample.mp4")
+        );
+        assert_eq!(dst.editor_size.get(), (1280.0, 800.0));
+
+        // Non-finite and out-of-bounds values sanitize safely.
+        assert_eq!(
+            sanitize_editor_size(f32::NAN, f32::INFINITY),
+            (DEFAULT_EDITOR_WIDTH, DEFAULT_EDITOR_HEIGHT)
+        );
+        dst.editor_size.set((100.0, 9999.0));
+        assert_eq!(dst.editor_size.restore_gen(), 2);
+        assert_eq!(dst.editor_size.get(), (MIN_EDITOR_WIDTH, MAX_EDITOR_HEIGHT));
+    }
+}

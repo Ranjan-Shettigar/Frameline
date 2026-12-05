@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/sync-core",
+    "crates/media-engine",
+    "crates/plugin",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+video-player-sync = { path = "crates/sync-core" }
+video-player-media = { path = "crates/media-engine" }
+
+nice-plug = "0.4.2"
+nice-plug-egui = { version = "0.6.0", default-features = false, features = ["wgpu"] }
+nice-plug-xtask = "0.1.1"
+egui = { version = "0.37.0", features = ["default_fonts"] }
+rfd = "0.18.0"
+
+ffmpeg-next = { version = "9.1.0", default-features = false, features = ["format", "codec", "software-scaling", "software-resampling"] }
+
+rtrb = "0.4.1"
+triple_buffer = "9.0.1"
+crossbeam-channel = "0.5"
+parking_lot = "0.12"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+windows = "0.61"
+raw-window-handle = "0.6"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
