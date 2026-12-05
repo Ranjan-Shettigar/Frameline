@@ -307,16 +307,16 @@ mod tests {
         // Seek to 0.99 s, start playing, advance 480 frames (10 ms) -> pauses at 1.0 s EOF.
         ctrl.apply_free_play_command(FreePlayCommand::Seek(Seconds::new(0.99).unwrap()));
         let e_play = match ctrl.apply_free_play_command(FreePlayCommand::SetPlaying(true)) {
-            SyncAction::Seek {
+            SyncAction::ContinuePlaying {
                 target,
                 epoch,
-                play_after,
+                drift_sec,
             } => {
                 assert!((target.as_f64() - 0.99).abs() < 1e-12);
-                assert!(play_after);
+                assert_eq!(drift_sec, 0.0);
                 epoch
             }
-            other => panic!("expected play Seek, got {other:?}"),
+            other => panic!("expected warm-resume ContinuePlaying, got {other:?}"),
         };
 
         // 240 frames (5 ms) stays ContinuePlaying.
@@ -398,13 +398,8 @@ mod tests {
 
         ctrl.apply_free_play_command(FreePlayCommand::Seek(Seconds::new(2.25).unwrap()));
         let e_play = match ctrl.apply_free_play_command(FreePlayCommand::SetPlaying(true)) {
-            SyncAction::Seek {
-                epoch, play_after, ..
-            } => {
-                assert!(play_after);
-                epoch
-            }
-            other => panic!("expected play Seek, got {other:?}"),
+            SyncAction::ContinuePlaying { epoch, .. } => epoch,
+            other => panic!("expected warm-resume ContinuePlaying, got {other:?}"),
         };
 
         assert!(ctrl.is_free_play_playing());
@@ -442,8 +437,8 @@ mod tests {
 
         ctrl.apply_free_play_command(FreePlayCommand::Seek(Seconds::new(0.99).unwrap()));
         let e_play = match ctrl.apply_free_play_command(FreePlayCommand::SetPlaying(true)) {
-            SyncAction::Seek { epoch, .. } => epoch,
-            other => panic!("expected play Seek, got {other:?}"),
+            SyncAction::ContinuePlaying { epoch, .. } => epoch,
+            other => panic!("expected warm-resume ContinuePlaying, got {other:?}"),
         };
 
         // First 240 frames (5 ms) continues at 0.99 -> 0.995 s.
@@ -488,6 +483,61 @@ mod tests {
                 assert!(!ctrl.is_free_play_playing());
             }
             other => panic!("expected Paused at EOF with loop disabled, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pause_and_resume_at_same_position_skips_redundant_seek() {
+        // DAW Sync: normal stop at the expected position keeps the epoch, and resume is warm.
+        let mut ctrl = SyncController::default();
+        let e1 = match ctrl.update_block(snap(true, Some(48_000)), 512) {
+            SyncAction::Seek { epoch, .. } => epoch,
+            other => panic!("expected initial Seek, got {other:?}"),
+        };
+        assert!(matches!(
+            ctrl.update_block(snap(true, Some(48_512)), 512),
+            SyncAction::ContinuePlaying { .. }
+        ));
+
+        match ctrl.update_block(snap(false, Some(49_024)), 512) {
+            SyncAction::Paused { epoch, .. } => assert_eq!(epoch, e1),
+            other => panic!("expected warm Paused without Seek, got {other:?}"),
+        }
+        match ctrl.update_block(snap(true, Some(49_024)), 512) {
+            SyncAction::ContinuePlaying { epoch, .. } => assert_eq!(epoch, e1),
+            other => panic!("expected warm-resume ContinuePlaying, got {other:?}"),
+        }
+
+        // Host jumps back to the start on stop: must still seek so frame 0 is primed.
+        match ctrl.update_block(snap(false, Some(0)), 512) {
+            SyncAction::Seek {
+                target,
+                epoch,
+                play_after,
+            } => {
+                assert_eq!(target, Seconds::ZERO);
+                assert!(epoch > e1);
+                assert!(!play_after);
+            }
+            other => panic!("expected Seek when stop jumps to 0.0, got {other:?}"),
+        }
+
+        // Free-Play: pause/resume keep the same epoch and never emit Seek.
+        let mut fp = SyncController::default();
+        fp.notify_media_loaded(Seconds::new(5.0));
+        fp.set_mode(PlaybackMode::FreePlay, None);
+        let e0 = match fp.apply_free_play_command(FreePlayCommand::SetPlaying(true)) {
+            SyncAction::ContinuePlaying { epoch, .. } => epoch,
+            other => panic!("expected ContinuePlaying, got {other:?}"),
+        };
+        match fp.apply_free_play_command(FreePlayCommand::SetPlaying(false)) {
+            SyncAction::Paused { epoch, .. } => assert_eq!(epoch, e0),
+            other => panic!("expected Paused, got {other:?}"),
+        }
+        assert!(!fp.is_free_play_playing());
+        match fp.apply_free_play_command(FreePlayCommand::SetPlaying(true)) {
+            SyncAction::ContinuePlaying { epoch, .. } => assert_eq!(epoch, e0),
+            other => panic!("expected warm ContinuePlaying, got {other:?}"),
         }
     }
 }

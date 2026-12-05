@@ -315,3 +315,276 @@ fn worker_delivers_frames_and_audio_end_to_end() {
 
     drop(engine);
 }
+
+fn synthesize_chunked_mp4(path: &std::path::Path, duration_secs: f64, width: u32, height: u32) {
+    let ffmpeg = std::env::var_os("FFMPEG_EXE")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.exists())
+        .or_else(|| {
+            let p = std::path::PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe");
+            p.exists().then_some(p)
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("ffmpeg"));
+
+    let dur = format!("{duration_secs:.3}");
+    let out = std::process::Command::new(&ffmpeg)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("testsrc2=size={width}x{height}:rate=30:duration={dur}"),
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("sine=frequency=440:sample_rate=44100:duration={dur}"),
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "30",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "160k",
+            "-ac",
+            "2",
+            "-ar",
+            "44100",
+            "-movflags",
+            "+frag_keyframe+empty_moov",
+            "-frag_duration",
+            "1000000",
+        ])
+        .arg(path)
+        .output()
+        .expect("spawn ffmpeg");
+    assert!(
+        out.status.success(),
+        "ffmpeg failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn budgeted_decode_preserves_video_frames_while_advancing_audio() {
+    let dir = TempDirGuard::new("budgeted_av");
+    let mp4 = dir.path().join("chunked_3s.mp4");
+    synthesize_chunked_mp4(&mp4, 3.0, 320, 240);
+
+    let rate_48k = SampleRate::new(48_000).unwrap();
+    let mut dec = MediaDecoder::open(&mp4, rate_48k, (320, 240)).expect("open chunked mp4");
+
+    let mut vframes = Vec::new();
+    let mut recycle = Vec::new();
+    let mut achunks = Vec::new();
+
+    // Decode with zero video-frame budget until audio is extracted across the first video chunk.
+    for _ in 0..64 {
+        let more = dec
+            .decode_next_batch_with_budget(None, Some(0), &mut vframes, &mut recycle, &mut achunks)
+            .expect("audio-ahead decode");
+        assert!(
+            vframes.is_empty(),
+            "zero video budget must not allocate/scale video frames"
+        );
+        if !achunks.is_empty() || !more {
+            break;
+        }
+    }
+    assert!(
+        !achunks.is_empty(),
+        "expected audio chunks even when video queue is full (budget = 0)"
+    );
+
+    // Drain remaining frames with a 1-frame budget and verify all queued video packets survive.
+    let mut total_video_frames = 0_usize;
+    let mut prev_v_pts = -1.0_f64;
+    loop {
+        vframes.clear();
+        let more = dec
+            .decode_next_batch_with_budget(None, Some(1), &mut vframes, &mut recycle, &mut achunks)
+            .expect("budgeted drain");
+        for vf in vframes.drain(..) {
+            assert!(
+                vf.pts_sec + 1e-6 >= prev_v_pts,
+                "video PTS moved backwards: {} < {}",
+                vf.pts_sec,
+                prev_v_pts
+            );
+            prev_v_pts = vf.pts_sec;
+            total_video_frames += 1;
+            recycle.push(vf.rgba);
+        }
+        if !more {
+            break;
+        }
+    }
+
+    assert!(
+        total_video_frames >= 80,
+        "expected >= 80 video frames from 3s @ 30fps, got {total_video_frames}"
+    );
+    let total_audio_frames: usize = achunks.iter().map(|c| c.stereo_samples.len() / 2).sum();
+    assert!(
+        total_audio_frames >= 130_000,
+        "expected ~144,000 audio frames at 48 kHz, got {total_audio_frames}"
+    );
+}
+
+#[test]
+fn chunk_interleaved_mp4_streams_audio_continuously_without_stalls() {
+    use video_player_sync::{
+        FreePlayCommand, PlaybackMode, SamplePos, SyncController, TransportSnapshot,
+    };
+
+    let dir = TempDirGuard::new("chunked_stream");
+    let mp4 = dir.path().join("chunked_1s_stream.mp4");
+    synthesize_chunked_mp4(&mp4, 4.5, 640, 360);
+
+    let host_hz = 48_000_u32;
+    let rate = SampleRate::new(host_hz).unwrap();
+    let target = Arc::new(AtomicPlaybackTarget::new());
+    let (engine, mut audio_rx, mut frame_rx) = MediaEngine::spawn(rate, Arc::clone(&target), None);
+    engine
+        .send_command(MediaCommand::SetViewportHint {
+            width: 640,
+            height: 360,
+        })
+        .expect("viewport hint");
+    engine
+        .send_command(MediaCommand::LoadFile(mp4))
+        .expect("load chunked mp4");
+
+    let ready_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < ready_deadline {
+        if matches!(engine.status(), MediaStatus::Ready { .. }) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(matches!(engine.status(), MediaStatus::Ready { .. }));
+
+    let mut ctrl = SyncController::default();
+    ctrl.notify_media_loaded(Seconds::new(4.5));
+    ctrl.set_mode(PlaybackMode::FreePlay, None);
+
+    // Pre-roll paused for 250 ms just like a user opening the plugin before hitting Play.
+    let block_samples = 480_usize;
+    let paused_action = ctrl.update_block(
+        TransportSnapshot {
+            playing: false,
+            pos_samples: Some(SamplePos::new(0)),
+            pos_seconds_fallback: None,
+            sample_rate: rate,
+            loop_range: None,
+        },
+        block_samples as u32,
+    );
+    target.publish_action(paused_action);
+    std::thread::sleep(Duration::from_millis(250));
+
+    let play_action = ctrl.apply_free_play_command(FreePlayCommand::SetPlaying(true));
+    target.publish_action(play_action);
+
+    let tol_samples = (f64::from(host_hz) * 0.025).round() as i64;
+    let block_dur = Duration::from_secs_f64(block_samples as f64 / f64::from(host_hz));
+    let mut pace_origin = Instant::now();
+    let mut pace_blocks = 0_u32;
+
+    let mut max_consecutive_empty_blocks = 0_usize;
+    let mut cur_consecutive_empty = 0_usize;
+    let mut active_audio_blocks = 0_usize;
+    let mut latest_video_pts = 0.0_f64;
+
+    for block in 0..320 {
+        if block == 120 {
+            let pause_action = ctrl.apply_free_play_command(FreePlayCommand::SetPlaying(false));
+            target.publish_action(pause_action);
+            std::thread::sleep(Duration::from_millis(120));
+            let resume_action = ctrl.apply_free_play_command(FreePlayCommand::SetPlaying(true));
+            target.publish_action(resume_action);
+            pace_origin = Instant::now();
+            pace_blocks = 0;
+        }
+
+        let action = ctrl.update_block(
+            TransportSnapshot {
+                playing: false,
+                pos_samples: Some(SamplePos::new(0)),
+                pos_seconds_fallback: None,
+                sample_rate: rate,
+                loop_range: None,
+            },
+            block_samples as u32,
+        );
+        target.publish_action(action);
+
+        let (epoch_raw, playhead_sec) = match action {
+            SyncAction::ContinuePlaying { target, epoch, .. }
+            | SyncAction::Seek { target, epoch, .. } => (epoch.as_u64(), target.as_f64()),
+            SyncAction::Paused {
+                position, epoch, ..
+            } => (epoch.as_u64(), position.as_f64()),
+            SyncAction::HoldPreRoll { epoch } => (epoch.as_u64(), 0.0),
+        };
+        let playhead_samples = (playhead_sec * f64::from(host_hz)).round() as i64;
+
+        let mut popped = 0_usize;
+        for i in 0..block_samples {
+            let s_target = playhead_samples + i as i64;
+            while let Ok(chunk) = audio_rx.read_chunk(1) {
+                let f = chunk.as_slices().0[0];
+                if f.epoch != epoch_raw || f.pts_samples < s_target - tol_samples {
+                    chunk.commit(1);
+                    continue;
+                }
+                if f.pts_samples <= s_target + tol_samples {
+                    chunk.commit(1);
+                    popped += 1;
+                }
+                break;
+            }
+        }
+
+        if popped == block_samples {
+            active_audio_blocks += 1;
+            cur_consecutive_empty = 0;
+        } else {
+            cur_consecutive_empty += 1;
+            max_consecutive_empty_blocks = max_consecutive_empty_blocks.max(cur_consecutive_empty);
+        }
+
+        if let Some(vf) = frame_rx.poll_latest()
+            && vf.width > 0
+        {
+            latest_video_pts = latest_video_pts.max(vf.pts_sec);
+        }
+
+        pace_blocks += 1;
+        let next_tick = pace_origin + block_dur.mul_f64(f64::from(pace_blocks));
+        while Instant::now() < next_tick {
+            std::thread::yield_now();
+        }
+    }
+
+    assert!(
+        active_audio_blocks >= 310,
+        "expected >= 310/320 contiguous audio blocks across 1s chunked MP4, got {active_audio_blocks}"
+    );
+    assert!(
+        max_consecutive_empty_blocks <= 3,
+        "unexpected mid-stream audio dropout: max_consecutive_empty_blocks={max_consecutive_empty_blocks}"
+    );
+    assert!(
+        latest_video_pts >= 2.5,
+        "expected video to advance past 2.5s alongside audio, stopped at {latest_video_pts:.3}s"
+    );
+    drop(engine);
+}

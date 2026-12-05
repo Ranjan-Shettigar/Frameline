@@ -15,8 +15,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use video_player_sync::{SampleRate, Seconds, SyncAction, TimelineEpoch};
 
-const AUDIO_RING_CAPACITY_FRAMES: usize = 16_384;
-const TARGET_AUDIO_BUFFER_FRAMES: usize = 4_800; // ~100 ms at 48 kHz
+const AUDIO_RING_CAPACITY_FRAMES: usize = 32_768;
+const TARGET_AUDIO_BUFFER_FRAMES: usize = 12_000; // ~250 ms at 48 kHz; PTS-matched so zero lag
 const MAX_QUEUED_VIDEO_FRAMES: usize = 4;
 const VIDEO_PRESENT_AHEAD_SEC: f64 = 0.015;
 const COMMAND_CHANNEL_CAPACITY: usize = 32;
@@ -30,6 +30,8 @@ pub struct AudioFrame {
     pub r: f32,
     /// Epoch active when this audio frame was produced.
     pub epoch: u64,
+    /// Exact timeline sample index (at the host sample rate) of this stereo frame.
+    pub pts_samples: i64,
 }
 
 /// Snapshot of [`AtomicPlaybackTarget`] read atomically by the media worker.
@@ -434,14 +436,32 @@ impl WorkerContext {
                 state.clear_queues();
                 if let Some(dec) = &mut state.decoder {
                     let target = Seconds::clamped(snap.seek_target_sec);
-                    match dec.seek_and_land(
-                        target,
-                        snap.epoch,
-                        snap.play_after_seek || snap.playing,
-                        &mut self.frame_pub,
-                        &mut state.batch_audio,
-                        &mut state.video_recycle,
-                    ) {
+                    let rolling = snap.play_after_seek || snap.playing;
+                    let live_target = Arc::clone(&self.playback_target);
+                    let live = move || live_target.playhead_seconds();
+                    let landed = if rolling {
+                        // Chase the live playhead so seek time never turns into A/V lag.
+                        dec.seek_and_land_live(
+                            target,
+                            snap.epoch,
+                            true,
+                            &live,
+                            &mut self.frame_pub,
+                            &mut state.batch_audio,
+                            &mut state.video_recycle,
+                        )
+                    } else {
+                        // Pre-buffer audio while paused so Play starts instantly.
+                        dec.seek_and_land(
+                            target,
+                            snap.epoch,
+                            !snap.preroll,
+                            &mut self.frame_pub,
+                            &mut state.batch_audio,
+                            &mut state.video_recycle,
+                        )
+                    };
+                    match landed {
                         Ok(_) => {
                             enqueue_audio(
                                 &mut state.audio_staging,
@@ -457,8 +477,17 @@ impl WorkerContext {
                 }
             }
 
+            let sample_rate_hz = self.host_sample_rate.as_f64();
+            let late_drop_samples = (sample_rate_hz * 0.025).round() as i64;
+            let late_cutoff_samples =
+                (snap.playhead_sec * sample_rate_hz).round() as i64 - late_drop_samples;
             while let Some(front) = state.audio_staging.front().copied() {
                 if front.epoch != snap.epoch.as_u64() {
+                    state.audio_staging.pop_front();
+                    continue;
+                }
+                if snap.playing && !snap.preroll && front.pts_samples < late_cutoff_samples {
+                    // Already behind the playhead: never queue stale audio.
                     state.audio_staging.pop_front();
                     continue;
                 }
@@ -471,20 +500,47 @@ impl WorkerContext {
 
             self.present_due_video(&snap, &mut state);
 
-            let can_decode = state.decoder.as_ref().is_some_and(|dec| {
-                !dec.is_eof()
-                    && snap.playing
-                    && !snap.preroll
-                    && state.video_queue.len() < MAX_QUEUED_VIDEO_FRAMES
-                    && (self.audio_ring_filled() < TARGET_AUDIO_BUFFER_FRAMES
-                        || state.video_queue.is_empty())
+            let ring_filled = self.audio_ring_filled();
+            let staged_audio = state.audio_staging.len();
+            let audio_buffered = ring_filled + staged_audio;
+            let decode_video_budget = state.decoder.as_ref().and_then(|dec| {
+                if dec.is_eof() || snap.preroll {
+                    return None;
+                }
+                let v_headroom = MAX_QUEUED_VIDEO_FRAMES.saturating_sub(state.video_queue.len());
+                let audio_needs =
+                    dec.can_demux_audio_ahead() && audio_buffered < TARGET_AUDIO_BUFFER_FRAMES;
+                if snap.playing {
+                    if v_headroom > 0 || audio_needs {
+                        Some(v_headroom)
+                    } else {
+                        None
+                    }
+                } else if state.video_queue.is_empty() {
+                    // Paused: decode 1 ahead video frame plus any audio along the way.
+                    Some(1)
+                } else if audio_needs {
+                    // Paused with video ready: keep demuxing audio cleanly up to target buffer
+                    // without inflating RGBA video memory.
+                    Some(0)
+                } else {
+                    None
+                }
             });
 
-            if can_decode {
+            if let Some(video_budget) = decode_video_budget {
                 if let Some(dec) = &mut state.decoder {
                     state.batch_video.clear();
                     state.batch_audio.clear();
-                    match dec.decode_next_batch(
+                    // While rolling, skip RGBA scaling of frames that are already late.
+                    let min_scale_pts = if snap.playing {
+                        Some((snap.playhead_sec - 0.040).max(0.0))
+                    } else {
+                        None
+                    };
+                    match dec.decode_next_batch_with_budget(
+                        min_scale_pts,
+                        Some(video_budget),
                         &mut state.batch_video,
                         &mut state.video_recycle,
                         &mut state.batch_audio,
@@ -516,10 +572,16 @@ impl WorkerContext {
                 continue;
             }
 
-            let wait_dur = if snap.playing && state.decoder.as_ref().is_some_and(|d| !d.is_eof()) {
-                Duration::from_millis(4)
+            let wait_dur = if state.decoder.as_ref().is_some_and(|d| !d.is_eof()) {
+                if snap.playing {
+                    Duration::from_millis(2)
+                } else {
+                    Duration::from_millis(4)
+                }
+            } else if state.decoder.is_some() {
+                Duration::from_millis(8)
             } else {
-                Duration::from_millis(16)
+                Duration::from_millis(25)
             };
 
             match self.cmd_rx.recv_timeout(wait_dur) {
@@ -576,7 +638,7 @@ impl WorkerContext {
                         let _ = dec.seek_and_land(
                             target,
                             snap.epoch,
-                            snap.playing && !snap.preroll,
+                            !snap.preroll,
                             &mut self.frame_pub,
                             &mut state.batch_audio,
                             &mut state.video_recycle,
@@ -610,6 +672,10 @@ impl WorkerContext {
     }
 
     fn present_due_video(&mut self, snap: &PlaybackTargetSnapshot, state: &mut WorkerState) {
+        if !snap.playing {
+            // Paused: hold pre-decoded upcoming frames until playback resumes.
+            return;
+        }
         let mut presented = false;
         while let Some(front) = state.video_queue.front() {
             if front.pts_sec > snap.playhead_sec + VIDEO_PRESENT_AHEAD_SEC {
@@ -661,11 +727,12 @@ fn enqueue_audio(
     let epoch_raw = epoch.as_u64();
     for chunk in batch_audio.drain(..) {
         let (pairs, _) = chunk.stereo_samples.as_chunks::<2>();
-        for &[l, r] in pairs {
+        for (idx, &[l, r]) in pairs.iter().enumerate() {
             audio_staging.push_back(AudioFrame {
                 l,
                 r,
                 epoch: epoch_raw,
+                pts_samples: chunk.start_sample + idx as i64,
             });
         }
     }

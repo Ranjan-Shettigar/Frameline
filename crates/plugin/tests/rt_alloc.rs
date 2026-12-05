@@ -71,6 +71,26 @@ mod zero_alloc_tests {
         (out, allocs)
     }
 
+    /// Pushes `count` contiguous timeline-stamped frames starting at `start_pts`.
+    fn push_frames(
+        tx: &mut rtrb::Producer<AudioFrame>,
+        count: usize,
+        l: f32,
+        r: f32,
+        epoch: TimelineEpoch,
+        start_pts: i64,
+    ) {
+        for i in 0..count {
+            tx.push(AudioFrame {
+                l,
+                r,
+                epoch: epoch.as_u64(),
+                pts_samples: start_pts + i as i64,
+            })
+            .unwrap();
+        }
+    }
+
     #[test]
     fn rt_audio_process_path_performs_zero_allocations_and_handles_declick_and_silence() {
         let rate = SampleRate::new(48_000).unwrap();
@@ -86,14 +106,7 @@ mod zero_alloc_tests {
 
         // Seed stale-epoch frames followed by matching-epoch frames.
         let stale_epoch = TimelineEpoch::INITIAL;
-        for _ in 0..16 {
-            tx.push(AudioFrame {
-                l: 0.9,
-                r: -0.9,
-                epoch: stale_epoch.as_u64(),
-            })
-            .unwrap();
-        }
+        push_frames(&mut tx, 16, 0.9, -0.9, stale_epoch, 0);
 
         // First block starts rolling -> advances epoch.
         let snap0 = TransportSnapshot {
@@ -110,14 +123,7 @@ mod zero_alloc_tests {
         };
         assert_ne!(active_epoch, stale_epoch);
 
-        for _ in 0..100 {
-            tx.push(AudioFrame {
-                l: 0.5,
-                r: -0.5,
-                epoch: active_epoch.as_u64(),
-            })
-            .unwrap();
-        }
+        push_frames(&mut tx, 100, 0.5, -0.5, active_epoch, 0);
 
         let (_, allocs) = count_allocs(|| {
             target.publish_action(first_action);
@@ -127,6 +133,7 @@ mod zero_alloc_tests {
                 Some(&mut rx),
                 active_epoch,
                 true,
+                0,
                 &params.video_gain_db,
                 false,
             );
@@ -159,6 +166,7 @@ mod zero_alloc_tests {
                     Some(&mut rx),
                     active_epoch,
                     true,
+                    cursor,
                     &params.video_gain_db,
                     false,
                 );
@@ -174,14 +182,7 @@ mod zero_alloc_tests {
         assert_eq!(out_r[511], 0.0);
 
         // Push fresh frames and verify muted produces exact 0.0 silence with 0 allocations.
-        for _ in 0..64 {
-            tx.push(AudioFrame {
-                l: 0.75,
-                r: 0.75,
-                epoch: active_epoch.as_u64(),
-            })
-            .unwrap();
-        }
+        push_frames(&mut tx, 64, 0.75, 0.75, active_epoch, cursor);
         out_l[..64].fill(1.0);
         out_r[..64].fill(1.0);
         let (_, mute_allocs) = count_allocs(|| {
@@ -191,10 +192,12 @@ mod zero_alloc_tests {
                 Some(&mut rx),
                 active_epoch,
                 true,
+                cursor,
                 &params.video_gain_db,
                 true,
             );
         });
+        cursor += 64;
         assert_eq!(mute_allocs, 0);
         assert_eq!(
             rx.slots(),
@@ -205,14 +208,7 @@ mod zero_alloc_tests {
         assert!(out_r[..64].iter().all(|&s| s == 0.0));
 
         // Mid-playback mute fades out smoothly over ~5 ms to exact 0.0, then unmutes cleanly.
-        for _ in 0..300 {
-            tx.push(AudioFrame {
-                l: 0.5,
-                r: -0.5,
-                epoch: active_epoch.as_u64(),
-            })
-            .unwrap();
-        }
+        push_frames(&mut tx, 300, 0.5, -0.5, active_epoch, cursor);
         let (_, pre_mute_allocs) = count_allocs(|| {
             audio_out.render_stereo(
                 &mut out_l[..300],
@@ -220,21 +216,16 @@ mod zero_alloc_tests {
                 Some(&mut rx),
                 active_epoch,
                 true,
+                cursor,
                 &params.video_gain_db,
                 false,
             );
         });
+        cursor += 300;
         assert_eq!(pre_mute_allocs, 0);
         assert_eq!(rx.slots(), 0);
 
-        for _ in 0..300 {
-            tx.push(AudioFrame {
-                l: 0.5,
-                r: -0.5,
-                epoch: active_epoch.as_u64(),
-            })
-            .unwrap();
-        }
+        push_frames(&mut tx, 300, 0.5, -0.5, active_epoch, cursor);
         let (_, mute_fade_allocs) = count_allocs(|| {
             audio_out.render_stereo(
                 &mut out_l[..300],
@@ -242,24 +233,19 @@ mod zero_alloc_tests {
                 Some(&mut rx),
                 active_epoch,
                 true,
+                cursor,
                 &params.video_gain_db,
                 true,
             );
         });
+        cursor += 300;
         assert_eq!(mute_fade_allocs, 0);
         assert_eq!(rx.slots(), 0);
         assert!(out_l[0].abs() > 0.0 && out_l[0] < 0.5);
         assert_eq!(out_l[299], 0.0);
         assert_eq!(out_r[299], 0.0);
 
-        for _ in 0..64 {
-            tx.push(AudioFrame {
-                l: 0.5,
-                r: -0.5,
-                epoch: active_epoch.as_u64(),
-            })
-            .unwrap();
-        }
+        push_frames(&mut tx, 64, 0.5, -0.5, active_epoch, cursor);
         let (_, unmute_allocs) = count_allocs(|| {
             audio_out.render_stereo(
                 &mut out_l[..64],
@@ -267,6 +253,7 @@ mod zero_alloc_tests {
                 Some(&mut rx),
                 active_epoch,
                 true,
+                cursor,
                 &params.video_gain_db,
                 false,
             );
@@ -287,6 +274,7 @@ mod zero_alloc_tests {
                 None,
                 TimelineEpoch::INITIAL,
                 false,
+                0,
                 &params.video_gain_db,
                 false,
             );
@@ -295,5 +283,74 @@ mod zero_alloc_tests {
         assert_eq!(unload_allocs, 0);
         assert!(out_l[..64].iter().all(|&s| s == 0.0));
         assert!(out_r[..64].iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn late_frames_are_skipped_so_audio_locks_to_playhead_without_lag() {
+        let rate = SampleRate::new(48_000).unwrap();
+        let params = VideoPlayerParams::default();
+        let mut audio_out = AudioOutputEngine::new();
+        audio_out.configure(rate);
+
+        let epoch = TimelineEpoch::INITIAL;
+        let (mut tx, mut rx) = rtrb::RingBuffer::<AudioFrame>::new(2048);
+        push_frames(&mut tx, 2000, 0.5, -0.5, epoch, 0);
+
+        let mut out_l = vec![0.0_f32; 64];
+        let mut out_r = vec![0.0_f32; 64];
+
+        // The timeline is already at sample 1900 while the ring still starts at sample 0:
+        // everything older than the 25 ms tolerance (1200 samples) must be skipped.
+        let (_, allocs) = count_allocs(|| {
+            audio_out.render_stereo(
+                &mut out_l,
+                &mut out_r,
+                Some(&mut rx),
+                epoch,
+                true,
+                1_900,
+                &params.video_gain_db,
+                false,
+            );
+        });
+        assert_eq!(allocs, 0, "catch-up path must not allocate");
+        assert_eq!(
+            rx.slots(),
+            2000 - 700 - 64,
+            "late frames must be dropped so playback locks onto the timeline"
+        );
+        assert!(out_l[63] > 0.05 && out_r[63] < -0.05);
+    }
+
+    #[test]
+    fn future_frames_are_held_until_the_timeline_reaches_them() {
+        let rate = SampleRate::new(48_000).unwrap();
+        let params = VideoPlayerParams::default();
+        let mut audio_out = AudioOutputEngine::new();
+        audio_out.configure(rate);
+
+        let epoch = TimelineEpoch::INITIAL;
+        let (mut tx, mut rx) = rtrb::RingBuffer::<AudioFrame>::new(2048);
+        // Audio starts 10_000 samples (~208 ms) ahead of the timeline.
+        push_frames(&mut tx, 256, 0.5, -0.5, epoch, 10_000);
+
+        let mut out_l = vec![1.0_f32; 64];
+        let mut out_r = vec![1.0_f32; 64];
+        let (_, allocs) = count_allocs(|| {
+            audio_out.render_stereo(
+                &mut out_l,
+                &mut out_r,
+                Some(&mut rx),
+                epoch,
+                true,
+                0,
+                &params.video_gain_db,
+                false,
+            );
+        });
+        assert_eq!(allocs, 0);
+        assert_eq!(rx.slots(), 256, "future frames must stay queued");
+        assert!(out_l.iter().all(|&s| s == 0.0));
+        assert!(out_r.iter().all(|&s| s == 0.0));
     }
 }

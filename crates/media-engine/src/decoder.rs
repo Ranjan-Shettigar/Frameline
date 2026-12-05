@@ -8,12 +8,15 @@ use ffmpeg_next::media::Type;
 use ffmpeg_next::software::{resampling, scaling};
 use ffmpeg_next::util::format::sample::Type as SampleType;
 use ffmpeg_next::{ChannelLayout, Packet, Rational, codec, decoder, ffi, format, frame};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use video_player_sync::{SampleRate, Seconds, TimelineEpoch};
 
 const RECYCLABLE_BUFFER_POOL_LIMIT: usize = 2;
 const SCALER_HYSTERESIS_PX: i32 = 4;
 const PACKETS_PER_BATCH: usize = 4;
+const AUDIO_AHEAD_MAX_PACKETS_PER_BATCH: usize = 24;
+const MAX_PENDING_VIDEO_PACKETS: usize = 512;
 
 /// Static metadata extracted when opening a media container.
 #[derive(Debug, Clone, PartialEq)]
@@ -56,6 +59,8 @@ pub struct DecodedVideoBuffer {
 pub struct DecodedAudioChunk {
     /// Timestamp of the first stereo frame in seconds.
     pub pts_sec: f64,
+    /// Exact timeline sample index (at host sample rate) of the first stereo frame.
+    pub start_sample: i64,
     /// Interleaved stereo `f32` samples (`[L0, R0, L1, R1, ...]`) at host sample rate.
     pub stereo_samples: Vec<f32>,
 }
@@ -87,7 +92,13 @@ pub struct MediaDecoder {
     host_sample_rate: SampleRate,
     audio: Option<AudioStreamState>,
     audio_trim_before_sec: Option<f64>,
-    sent_eof: bool,
+    next_audio_pts_samples: Option<i64>,
+    stream_start_sec: f64,
+    last_skipped_video_pts: Option<f64>,
+    pending_video_packets: VecDeque<Packet>,
+    demux_eof: bool,
+    sent_video_eof: bool,
+    sent_audio_eof: bool,
     reached_eof: bool,
 }
 
@@ -218,6 +229,16 @@ impl MediaDecoder {
             audio_channels: audio.as_ref().map(|a| a.decoder.channels()),
         };
 
+        // SAFETY: `input.as_ptr()` points to the live `AVFormatContext` owned by `input`;
+        // `start_time` is a plain integer field read once while `input` is borrowed.
+        let raw_start = unsafe { (*input.as_ptr()).start_time };
+        let stream_start_sec = if raw_start != ffi::AV_NOPTS_VALUE && raw_start > 0 {
+            let sec = raw_start as f64 / f64::from(ffi::AV_TIME_BASE);
+            if sec < 1.0e7 { sec } else { 0.0 }
+        } else {
+            0.0
+        };
+
         Ok(Self {
             input,
             metadata,
@@ -233,7 +254,13 @@ impl MediaDecoder {
             host_sample_rate,
             audio,
             audio_trim_before_sec: None,
-            sent_eof: false,
+            next_audio_pts_samples: None,
+            stream_start_sec,
+            last_skipped_video_pts: None,
+            pending_video_packets: VecDeque::new(),
+            demux_eof: false,
+            sent_video_eof: false,
+            sent_audio_eof: false,
             reached_eof: false,
         })
     }
@@ -246,6 +273,14 @@ impl MediaDecoder {
     /// Returns `true` if all streams have finished draining after container EOF.
     pub fn is_eof(&self) -> bool {
         self.reached_eof
+    }
+
+    /// Returns `true` if the container still has unconsumed audio packets to demux/drain.
+    pub fn can_demux_audio_ahead(&self) -> bool {
+        !self.demux_eof
+            && self.audio.is_some()
+            && !self.sent_audio_eof
+            && self.pending_video_packets.len() < MAX_PENDING_VIDEO_PACKETS
     }
 
     /// Updates the DAW host audio sample rate, forcing resampler recreation on the next frame.
@@ -278,7 +313,8 @@ impl MediaDecoder {
     ///
     /// Returns [`MediaError::SeekFailed`] if FFmpeg refuses to seek the stream.
     pub fn seek(&mut self, target: Seconds) -> Result<(), MediaError> {
-        let ts_us = (target.as_f64() * f64::from(ffi::AV_TIME_BASE)).round() as i64;
+        let ts_us = ((target.as_f64() + self.stream_start_sec) * f64::from(ffi::AV_TIME_BASE))
+            .round() as i64;
         if let Err(primary_err) = self.input.seek(ts_us, ..ts_us.saturating_add(1)) {
             self.input
                 .seek(ts_us, ..)
@@ -295,7 +331,11 @@ impl MediaDecoder {
             audio.flushed_resampler = false;
         }
         self.audio_trim_before_sec = Some(target.as_f64());
-        self.sent_eof = false;
+        self.next_audio_pts_samples = None;
+        self.pending_video_packets.clear();
+        self.demux_eof = false;
+        self.sent_video_eof = false;
+        self.sent_audio_eof = false;
         self.reached_eof = false;
         Ok(())
     }
@@ -317,10 +357,64 @@ impl MediaDecoder {
         audio_out: &mut Vec<DecodedAudioChunk>,
         video_recycle: &mut Vec<Vec<u8>>,
     ) -> Result<Option<f64>, MediaError> {
+        self.seek_and_land_inner(
+            target,
+            epoch,
+            collect_audio,
+            None,
+            frame_pub,
+            audio_out,
+            video_recycle,
+            true,
+        )
+    }
+
+    /// Like [`Self::seek_and_land`], but chases `live_target_sec` (for example the live DAW
+    /// playhead) while decoding so time spent seeking never becomes audio/video lag.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MediaError`] if seeking or decoding fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seek_and_land_live(
+        &mut self,
+        target: Seconds,
+        epoch: TimelineEpoch,
+        collect_audio: bool,
+        live_target_sec: &dyn Fn() -> f64,
+        frame_pub: &mut FramePublisher,
+        audio_out: &mut Vec<DecodedAudioChunk>,
+        video_recycle: &mut Vec<Vec<u8>>,
+    ) -> Result<Option<f64>, MediaError> {
+        self.seek_and_land_inner(
+            target,
+            epoch,
+            collect_audio,
+            Some(live_target_sec),
+            frame_pub,
+            audio_out,
+            video_recycle,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn seek_and_land_inner(
+        &mut self,
+        target: Seconds,
+        epoch: TimelineEpoch,
+        collect_audio: bool,
+        live_target_sec: Option<&dyn Fn() -> f64>,
+        frame_pub: &mut FramePublisher,
+        audio_out: &mut Vec<DecodedAudioChunk>,
+        video_recycle: &mut Vec<Vec<u8>>,
+        allow_eof_fallback: bool,
+    ) -> Result<Option<f64>, MediaError> {
         self.seek(target)?;
         audio_out.clear();
+        self.last_skipped_video_pts = None;
 
-        let target_sec = target.as_f64();
+        let mut effective_target = target.as_f64();
         let half_frame_sec = if self.metadata.fps > 1.0 {
             0.5 / self.metadata.fps
         } else {
@@ -332,9 +426,20 @@ impl MediaDecoder {
         let mut staging_audio = Vec::new();
 
         loop {
+            if let Some(live) = live_target_sec {
+                let live_sec = live();
+                if live_sec.is_finite() && live_sec > effective_target {
+                    effective_target = live_sec;
+                    if self.audio_trim_before_sec.is_some() {
+                        self.audio_trim_before_sec = Some(live_sec);
+                    }
+                }
+            }
             staging_video.clear();
             staging_audio.clear();
 
+            // Frames that end before the target are never displayed, so skip their RGBA scaling.
+            let min_scale_pts = Some((effective_target - half_frame_sec).max(0.0));
             let more = self.decode_next_batch_internal(
                 &mut staging_video,
                 video_recycle,
@@ -343,6 +448,8 @@ impl MediaDecoder {
                 } else {
                     None
                 },
+                min_scale_pts,
+                None,
             )?;
 
             if collect_audio {
@@ -359,7 +466,7 @@ impl MediaDecoder {
                 if let Some(prev) = best_video.replace(frame) {
                     recycle_buffer(video_recycle, prev.rgba);
                 }
-                if pts + half_frame_sec >= target_sec {
+                if pts + half_frame_sec >= effective_target {
                     landed = true;
                 }
             }
@@ -376,6 +483,18 @@ impl MediaDecoder {
             });
             recycle_buffer(video_recycle, frame.rgba);
             Ok(Some(pts_sec))
+        } else if allow_eof_fallback && let Some(last_pts) = self.last_skipped_video_pts {
+            // Seeking at/after the final frame: re-land on the last frame that was skipped.
+            self.seek_and_land_inner(
+                Seconds::clamped(last_pts),
+                epoch,
+                false,
+                None,
+                frame_pub,
+                audio_out,
+                video_recycle,
+                false,
+            )
         } else {
             Ok(None)
         }
@@ -394,7 +513,59 @@ impl MediaDecoder {
         video_recycle: &mut Vec<Vec<u8>>,
         audio_out: &mut Vec<DecodedAudioChunk>,
     ) -> Result<bool, MediaError> {
-        self.decode_next_batch_internal(video_out, video_recycle, Some(audio_out))
+        self.decode_next_batch_internal(video_out, video_recycle, Some(audio_out), None, None)
+    }
+
+    /// Like [`Self::decode_next_batch`], but skips RGBA scaling for video frames whose PTS is
+    /// earlier than `min_video_pts_sec` (late frames that would never be shown).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MediaError`] on decoder, scaler, or resampler failures.
+    pub fn decode_next_batch_skipping_before(
+        &mut self,
+        min_video_pts_sec: Option<f64>,
+        video_out: &mut Vec<DecodedVideoBuffer>,
+        video_recycle: &mut Vec<Vec<u8>>,
+        audio_out: &mut Vec<DecodedAudioChunk>,
+    ) -> Result<bool, MediaError> {
+        self.decode_next_batch_internal(
+            video_out,
+            video_recycle,
+            Some(audio_out),
+            min_video_pts_sec,
+            None,
+        )
+    }
+
+    /// Like [`Self::decode_next_batch_skipping_before`], capping newly decoded video frames to
+    /// `max_video_frames` while still queuing compressed video packets so audio keeps streaming.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MediaError`] on decoder, scaler, or resampler failures.
+    pub fn decode_next_batch_with_budget(
+        &mut self,
+        min_video_pts_sec: Option<f64>,
+        max_video_frames: Option<usize>,
+        video_out: &mut Vec<DecodedVideoBuffer>,
+        video_recycle: &mut Vec<Vec<u8>>,
+        audio_out: &mut Vec<DecodedAudioChunk>,
+    ) -> Result<bool, MediaError> {
+        self.decode_next_batch_internal(
+            video_out,
+            video_recycle,
+            Some(audio_out),
+            min_video_pts_sec,
+            max_video_frames,
+        )
+    }
+
+    fn update_reached_eof(&mut self) {
+        self.reached_eof = self.demux_eof
+            && self.pending_video_packets.is_empty()
+            && self.sent_video_eof
+            && (self.audio.is_none() || self.sent_audio_eof);
     }
 
     fn decode_next_batch_internal(
@@ -402,60 +573,128 @@ impl MediaDecoder {
         video_out: &mut Vec<DecodedVideoBuffer>,
         video_recycle: &mut Vec<Vec<u8>>,
         mut audio_out: Option<&mut Vec<DecodedAudioChunk>>,
+        min_video_pts_sec: Option<f64>,
+        max_video_frames: Option<usize>,
     ) -> Result<bool, MediaError> {
         if self.reached_eof {
             return Ok(false);
         }
 
-        let mut packet = Packet::empty();
         let initial_v = video_out.len();
         let initial_a = audio_out.as_ref().map_or(0, |a| a.len());
+        let max_video_cap =
+            max_video_frames.map_or(usize::MAX, |limit| initial_v.saturating_add(limit));
 
-        for _ in 0..PACKETS_PER_BATCH {
-            if !self.sent_eof {
-                match packet.read(&mut self.input) {
-                    Ok(()) => {
-                        let stream_idx = packet.stream();
-                        if stream_idx == self.video_stream_index {
+        // 1) Drain queued compressed video packets first whenever the video queue has room.
+        if video_out.len() < max_video_cap && !self.pending_video_packets.is_empty() {
+            let mut steps = 0_usize;
+            let step_limit = PACKETS_PER_BATCH.max(8);
+            while video_out.len() < max_video_cap && steps < step_limit {
+                let Some(pkt) = self.pending_video_packets.pop_front() else {
+                    break;
+                };
+                self.send_video_packet(&pkt)?;
+                self.drain_video_frames(video_out, video_recycle, min_video_pts_sec)?;
+                steps += 1;
+            }
+        }
+
+        // 2) Flush the video decoder once the container reached EOF and all queued packets are fed.
+        if self.demux_eof
+            && self.pending_video_packets.is_empty()
+            && !self.sent_video_eof
+            && video_out.len() < max_video_cap
+        {
+            self.sent_video_eof = true;
+            let _ = self.video_decoder.send_eof();
+            self.drain_video_frames(video_out, video_recycle, min_video_pts_sec)?;
+        }
+
+        if video_out.len() > initial_v {
+            self.update_reached_eof();
+            return Ok(!self.reached_eof);
+        }
+
+        // 3) Demux fresh packets: decode video up to `max_video_cap`, queue overflow video packets
+        // in compressed form so chunk-interleaved containers never starve audio decoding.
+        let max_demux_steps = if max_video_frames == Some(0) {
+            AUDIO_AHEAD_MAX_PACKETS_PER_BATCH
+        } else {
+            PACKETS_PER_BATCH
+        };
+
+        for _ in 0..max_demux_steps {
+            if self.demux_eof {
+                break;
+            }
+            let can_decode_video =
+                video_out.len() < max_video_cap && self.pending_video_packets.is_empty();
+            let can_queue_video = self.pending_video_packets.len() < MAX_PENDING_VIDEO_PACKETS;
+            if video_out.len() >= max_video_cap
+                && (!can_queue_video
+                    || audio_out.is_none()
+                    || self.audio.is_none()
+                    || self.sent_audio_eof)
+            {
+                break;
+            }
+
+            let mut packet = Packet::empty();
+            match packet.read(&mut self.input) {
+                Ok(()) => {
+                    let stream_idx = packet.stream();
+                    if stream_idx == self.video_stream_index {
+                        if can_decode_video {
                             self.send_video_packet(&packet)?;
-                            self.drain_video_frames(video_out, video_recycle)?;
-                        } else if self
-                            .audio
-                            .as_ref()
-                            .is_some_and(|a| a.stream_index == stream_idx)
-                        {
-                            self.send_audio_packet(&packet)?;
-                            self.drain_audio_frames(audio_out.as_deref_mut())?;
+                            self.drain_video_frames(video_out, video_recycle, min_video_pts_sec)?;
+                        } else if can_queue_video {
+                            self.pending_video_packets.push_back(packet);
                         }
+                    } else if self
+                        .audio
+                        .as_ref()
+                        .is_some_and(|a| a.stream_index == stream_idx)
+                    {
+                        self.send_audio_packet(&packet)?;
+                        self.drain_audio_frames(audio_out.as_deref_mut())?;
                     }
-                    Err(ffmpeg_next::Error::Eof) => {
-                        self.sent_eof = true;
-                        let _ = self.video_decoder.send_eof();
-                        self.drain_video_frames(video_out, video_recycle)?;
+                }
+                Err(ffmpeg_next::Error::Eof) => {
+                    self.demux_eof = true;
+                    if !self.sent_audio_eof {
+                        self.sent_audio_eof = true;
                         if let Some(audio) = &mut self.audio {
                             let _ = audio.decoder.send_eof();
                         }
                         self.drain_audio_frames(audio_out.as_deref_mut())?;
                         self.flush_audio_resampler(audio_out.as_deref_mut())?;
-                        self.reached_eof = true;
-                        return Ok(false);
                     }
-                    Err(err) => {
-                        return Err(MediaError::DecodeFailed {
-                            context: "reading packet",
-                            source: err,
-                        });
+                    if self.pending_video_packets.is_empty()
+                        && video_out.len() < max_video_cap
+                        && !self.sent_video_eof
+                    {
+                        self.sent_video_eof = true;
+                        let _ = self.video_decoder.send_eof();
+                        self.drain_video_frames(video_out, video_recycle, min_video_pts_sec)?;
                     }
+                    break;
+                }
+                Err(err) => {
+                    return Err(MediaError::DecodeFailed {
+                        context: "reading packet",
+                        source: err,
+                    });
                 }
             }
 
-            let produced_anything = video_out.len() > initial_v
-                || audio_out.as_ref().is_some_and(|a| a.len() > initial_a);
-            if produced_anything {
-                return Ok(true);
+            let produced_video = video_out.len() > initial_v;
+            let produced_audio = audio_out.as_ref().is_some_and(|a| a.len() > initial_a);
+            if produced_video || produced_audio {
+                break;
             }
         }
 
+        self.update_reached_eof();
         Ok(!self.reached_eof)
     }
 
@@ -488,6 +727,7 @@ impl MediaDecoder {
         &mut self,
         video_out: &mut Vec<DecodedVideoBuffer>,
         video_recycle: &mut Vec<Vec<u8>>,
+        min_scale_pts_sec: Option<f64>,
     ) -> Result<(), MediaError> {
         loop {
             match self
@@ -500,7 +740,16 @@ impl MediaDecoder {
                         .timestamp()
                         .or_else(|| self.video_decoded_frame.pts())
                         .map_or(0.0, |ts| ticks_to_seconds(ts, self.video_time_base))
-                        .max(0.0);
+                        - self.stream_start_sec;
+                    let frame_pts = frame_pts.max(0.0);
+
+                    if min_scale_pts_sec.is_some_and(|min_pts| frame_pts < min_pts) {
+                        self.last_skipped_video_pts = Some(
+                            self.last_skipped_video_pts
+                                .map_or(frame_pts, |prev| prev.max(frame_pts)),
+                        );
+                        continue;
+                    }
 
                     let converted = self.scale_current_video_frame(frame_pts, video_recycle)?;
                     video_out.push(converted);
@@ -629,7 +878,8 @@ impl MediaDecoder {
                         .timestamp()
                         .or_else(|| audio.decoded_frame.pts())
                         .map_or(0.0, |ts| ticks_to_seconds(ts, audio.time_base))
-                        .max(0.0);
+                        - self.stream_start_sec;
+                    let frame_pts = frame_pts.max(0.0);
 
                     let src_fmt = audio.decoded_frame.format();
                     if src_fmt == Sample::None {
@@ -690,6 +940,7 @@ impl MediaDecoder {
                         frame_pts,
                         self.host_sample_rate,
                         &mut self.audio_trim_before_sec,
+                        &mut self.next_audio_pts_samples,
                         out_vec,
                     );
                 }
@@ -738,6 +989,7 @@ impl MediaDecoder {
                 tail_pts,
                 self.host_sample_rate,
                 &mut self.audio_trim_before_sec,
+                &mut self.next_audio_pts_samples,
                 out_vec,
             );
             flush_frame =
@@ -750,6 +1002,7 @@ impl MediaDecoder {
                 tail_pts,
                 self.host_sample_rate,
                 &mut self.audio_trim_before_sec,
+                &mut self.next_audio_pts_samples,
                 out_vec,
             );
         }
@@ -770,6 +1023,7 @@ fn push_resampled_audio_frame(
     frame_pts: f64,
     host_sample_rate: SampleRate,
     trim_before_sec: &mut Option<f64>,
+    next_pts_samples: &mut Option<i64>,
     out_vec: &mut Vec<DecodedAudioChunk>,
 ) {
     let n_samples = out_frame.samples();
@@ -816,8 +1070,17 @@ fn push_resampled_audio_frame(
         stereo_samples.push(f32::from_ne_bytes(bytes));
     }
     if !stereo_samples.is_empty() {
+        // Keep consecutive chunks sample-contiguous; only re-anchor on real timestamp gaps.
+        let raw_start = (chunk_pts * host_sample_rate.as_f64()).round() as i64;
+        let tolerance = i64::from(host_sample_rate.as_u32() / 40);
+        let start_sample = match *next_pts_samples {
+            Some(expected) if (raw_start - expected).abs() <= tolerance => expected,
+            _ => raw_start,
+        };
+        *next_pts_samples = Some(start_sample + (stereo_samples.len() / 2) as i64);
         out_vec.push(DecodedAudioChunk {
             pts_sec: chunk_pts,
+            start_sample,
             stereo_samples,
         });
     }

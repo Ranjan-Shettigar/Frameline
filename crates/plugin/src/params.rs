@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use video_player_sync::PlaybackMode;
 
 /// Minimum allowed logical editor width in pixels.
-pub const MIN_EDITOR_WIDTH: f32 = 480.0;
+pub const MIN_EDITOR_WIDTH: f32 = 240.0;
 /// Maximum allowed logical editor width in pixels.
 pub const MAX_EDITOR_WIDTH: f32 = 3840.0;
 /// Minimum allowed logical editor height in pixels.
-pub const MIN_EDITOR_HEIGHT: f32 = 300.0;
+pub const MIN_EDITOR_HEIGHT: f32 = 150.0;
 /// Maximum allowed logical editor height in pixels.
 pub const MAX_EDITOR_HEIGHT: f32 = 2160.0;
 

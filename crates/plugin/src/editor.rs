@@ -24,6 +24,7 @@ use video_player_media::{FrameReceiver, MediaCommand, MediaMetadata, MediaStatus
 use video_player_sync::{FreePlayCommand, Seconds};
 
 const VIEWPORT_HINT_HYSTERESIS_PX: i32 = 8;
+const VIEWPORT_RESIZE_DEBOUNCE: Duration = Duration::from_millis(180);
 const SCRUB_SEEK_MIN_STEP_SEC: f64 = 0.025;
 const PLAYHEAD_REFRESH_INTERVAL: Duration = Duration::from_millis(33);
 const OVERLAY_FADE_DURATION_SEC: f32 = 0.20;
@@ -53,6 +54,108 @@ enum HostSizeSync {
     RestoreExact(Vec2),
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ControlMetrics {
+    pad_x: f32,
+    pad_bottom: f32,
+    btn: f32,
+    open_w: f32,
+    open_show_text: bool,
+    gap_tight: f32,
+    gap_group: f32,
+    seek_gap_y: f32,
+    seek_row_h: f32,
+    show_timestamps: bool,
+    ts_w: f32,
+    ts_gap: f32,
+    knob_arc_r: f32,
+    knob_dial_r: f32,
+    knob_stroke: f32,
+    header_h: f32,
+    show_specs: bool,
+}
+
+impl ControlMetrics {
+    fn for_width(width: f32) -> Self {
+        if width >= 340.0 {
+            Self {
+                pad_x: 10.0,
+                pad_bottom: 12.0,
+                btn: 32.0,
+                open_w: 78.0,
+                open_show_text: true,
+                gap_tight: 6.0,
+                gap_group: 10.0,
+                seek_gap_y: 8.0,
+                seek_row_h: 18.0,
+                show_timestamps: true,
+                ts_w: 68.0,
+                ts_gap: 10.0,
+                knob_arc_r: 12.0,
+                knob_dial_r: 8.0,
+                knob_stroke: 2.5,
+                header_h: 38.0,
+                show_specs: true,
+            }
+        } else if width >= 260.0 {
+            Self {
+                pad_x: 8.0,
+                pad_bottom: 12.0,
+                btn: 28.0,
+                open_w: 28.0,
+                open_show_text: false,
+                gap_tight: 4.0,
+                gap_group: 6.0,
+                seek_gap_y: 6.0,
+                seek_row_h: 16.0,
+                show_timestamps: true,
+                ts_w: 62.0,
+                ts_gap: 8.0,
+                knob_arc_r: 10.5,
+                knob_dial_r: 7.0,
+                knob_stroke: 2.2,
+                header_h: 34.0,
+                show_specs: false,
+            }
+        } else {
+            Self {
+                pad_x: 6.0,
+                pad_bottom: 12.0,
+                btn: 24.0,
+                open_w: 24.0,
+                open_show_text: false,
+                gap_tight: 4.0,
+                gap_group: 6.0,
+                seek_gap_y: 5.0,
+                seek_row_h: 16.0,
+                show_timestamps: false,
+                ts_w: 0.0,
+                ts_gap: 0.0,
+                knob_arc_r: 9.0,
+                knob_dial_r: 6.0,
+                knob_stroke: 2.0,
+                header_h: 32.0,
+                show_specs: false,
+            }
+        }
+    }
+
+    #[inline]
+    fn icon_scale(&self) -> f32 {
+        self.btn / 32.0
+    }
+
+    #[inline]
+    fn square_radius(&self) -> CornerRadius {
+        CornerRadius::same((6.0 * self.icon_scale()).round().clamp(4.0, 8.0) as u8)
+    }
+
+    #[inline]
+    fn circle_radius(&self) -> CornerRadius {
+        CornerRadius::same((self.btn * 0.5).ceil() as u8)
+    }
+}
+
 /// Embedded `egui` editor application for `Video Player`.
 pub struct VideoPlayerApp {
     shared: Arc<SharedPluginState>,
@@ -64,6 +167,7 @@ pub struct VideoPlayerApp {
     drop_target: Option<DropTargetGuard>,
     file_dialog_open: Arc<AtomicBool>,
     last_viewport_hint: (u32, u32),
+    pending_viewport_hint: Option<((u32, u32), Instant)>,
     dismissed_error: Option<String>,
     free_play_scrub_sec: f64,
     last_sent_scrub_sec: f64,
@@ -91,6 +195,7 @@ impl VideoPlayerApp {
             drop_target: None,
             file_dialog_open: Arc::new(AtomicBool::new(false)),
             last_viewport_hint: (0, 0),
+            pending_viewport_hint: None,
             dismissed_error: None,
             free_play_scrub_sec: 0.0,
             last_sent_scrub_sec: 0.0,
@@ -286,6 +391,57 @@ impl VideoPlayerApp {
         self.last_uploaded_gen = current.generation;
     }
 
+    fn update_viewport_hint(&mut self, ui: &Ui, root_rect: Rect) {
+        let ppp = ui.pixels_per_point();
+        let phys_w = (root_rect.width() * ppp).round().max(64.0) as u32;
+        let phys_h = (root_rect.height() * ppp).round().max(64.0) as u32;
+
+        if self.last_viewport_hint == (0, 0) {
+            self.last_viewport_hint = (phys_w, phys_h);
+            self.pending_viewport_hint = None;
+            self.shared
+                .send_media_command(MediaCommand::SetViewportHint {
+                    width: phys_w,
+                    height: phys_h,
+                });
+            return;
+        }
+
+        let dw = (phys_w as i32 - self.last_viewport_hint.0 as i32).abs();
+        let dh = (phys_h as i32 - self.last_viewport_hint.1 as i32).abs();
+        if dw <= VIEWPORT_HINT_HYSTERESIS_PX && dh <= VIEWPORT_HINT_HYSTERESIS_PX {
+            self.pending_viewport_hint = None;
+            return;
+        }
+
+        // Debounce `SetViewportHint` during live resize drags so GPU linear filtering scales the
+        // existing video texture smoothly without tearing down `swscale` on every pixel delta.
+        let now = Instant::now();
+        match self.pending_viewport_hint {
+            Some((prev_target, changed_at))
+                if (phys_w as i32 - prev_target.0 as i32).abs() <= VIEWPORT_HINT_HYSTERESIS_PX
+                    && (phys_h as i32 - prev_target.1 as i32).abs()
+                        <= VIEWPORT_HINT_HYSTERESIS_PX =>
+            {
+                if now.duration_since(changed_at) >= VIEWPORT_RESIZE_DEBOUNCE {
+                    self.last_viewport_hint = (phys_w, phys_h);
+                    self.pending_viewport_hint = None;
+                    self.shared
+                        .send_media_command(MediaCommand::SetViewportHint {
+                            width: phys_w,
+                            height: phys_h,
+                        });
+                } else {
+                    ui.ctx().request_repaint_after(VIEWPORT_RESIZE_DEBOUNCE);
+                }
+            }
+            _ => {
+                self.pending_viewport_hint = Some(((phys_w, phys_h), now));
+                ui.ctx().request_repaint_after(VIEWPORT_RESIZE_DEBOUNCE);
+            }
+        }
+    }
+
     fn spawn_file_picker(&self) {
         if self
             .file_dialog_open
@@ -317,27 +473,20 @@ impl VideoPlayerApp {
         }
     }
 
-    fn render_video_canvas(&mut self, ui: &mut Ui, root_rect: Rect, status: &MediaStatus) {
+    fn render_video_canvas(
+        &mut self,
+        ui: &mut Ui,
+        root_rect: Rect,
+        status: &MediaStatus,
+        metrics: &ControlMetrics,
+    ) {
         let canvas_bg = if self.texture.is_some() {
             BG_VIDEO
         } else {
             BG_CANVAS
         };
         ui.painter().rect_filled(root_rect, 0.0, canvas_bg);
-
-        let ppp = ui.pixels_per_point();
-        let phys_w = (root_rect.width() * ppp).round().max(64.0) as u32;
-        let phys_h = (root_rect.height() * ppp).round().max(64.0) as u32;
-        let dw = (phys_w as i32 - self.last_viewport_hint.0 as i32).abs();
-        let dh = (phys_h as i32 - self.last_viewport_hint.1 as i32).abs();
-        if dw > VIEWPORT_HINT_HYSTERESIS_PX || dh > VIEWPORT_HINT_HYSTERESIS_PX {
-            self.last_viewport_hint = (phys_w, phys_h);
-            self.shared
-                .send_media_command(MediaCommand::SetViewportHint {
-                    width: phys_w,
-                    height: phys_h,
-                });
-        }
+        self.update_viewport_hint(ui, root_rect);
 
         if let Some(tex) = &self.texture {
             let aspect = match status {
@@ -352,19 +501,22 @@ impl VideoPlayerApp {
             let fitted = fit_aspect_rect(root_rect, aspect);
             Image::new(SizedTexture::new(tex.id(), fitted.size())).paint_at(ui, fitted);
         } else {
-            let top_clear = (root_rect.top() + 58.0).min(root_rect.bottom());
-            let bottom_clear = (root_rect.bottom() - 104.0).max(top_clear);
+            let bottom_reserved =
+                metrics.pad_bottom + metrics.btn + metrics.seek_gap_y + metrics.seek_row_h + 6.0;
+            let top_clear = (root_rect.top() + metrics.header_h + 4.0).min(root_rect.bottom());
+            let bottom_clear = (root_rect.bottom() - bottom_reserved).max(top_clear);
+            let inset_x = (metrics.pad_x * 1.4).min(root_rect.width() * 0.15);
             let drop_rect = Rect::from_min_max(
-                pos2(root_rect.left() + 24.0, top_clear),
+                pos2(root_rect.left() + inset_x, top_clear),
                 pos2(
-                    (root_rect.right() - 24.0).max(root_rect.left() + 24.0),
+                    (root_rect.right() - inset_x).max(root_rect.left() + inset_x),
                     bottom_clear,
                 ),
             );
-            if drop_rect.width() > 64.0 && drop_rect.height() > 48.0 {
+            if drop_rect.width() > 48.0 && drop_rect.height() > 28.0 {
                 ui.painter().rect_stroke(
                     drop_rect,
-                    CornerRadius::same(10),
+                    CornerRadius::same(8),
                     Stroke::new(1.5, BTN_NEUTRAL),
                     StrokeKind::Inside,
                 );
@@ -373,31 +525,43 @@ impl VideoPlayerApp {
                 MediaStatus::Loading { path } => {
                     format!("Loading {}...", file_name_str(path))
                 }
+                _ if root_rect.width() < 280.0 => "Drop video or click Open".to_string(),
                 _ => "Drop a video file here or click Open...".to_string(),
             };
-            let center = if drop_rect.height() > 30.0 {
+            let center = if drop_rect.height() > 20.0 {
                 drop_rect.center()
             } else {
                 root_rect.center()
+            };
+            let font_size = if root_rect.width() < 300.0 {
+                12.5
+            } else {
+                14.0
             };
             ui.painter().text(
                 center,
                 Align2::CENTER_CENTER,
                 prompt,
-                FontId::proportional(15.0),
+                FontId::proportional(font_size),
                 TEXT_SECONDARY,
             );
         }
     }
 
-    fn render_top_overlay(&mut self, ui: &mut Ui, root_rect: Rect, status: &MediaStatus) {
+    fn render_top_overlay(
+        &mut self,
+        ui: &mut Ui,
+        root_rect: Rect,
+        status: &MediaStatus,
+        metrics: &ControlMetrics,
+    ) {
         let alpha = self.overlay_alpha;
         if alpha <= 0.01 {
             return;
         }
 
         let y_off = -8.0 * (1.0 - alpha);
-        let grad_h = 92.0_f32.min(root_rect.height() * 0.4);
+        let grad_h = (metrics.header_h + 36.0).min(root_rect.height() * 0.38);
         let grad_rect = Rect::from_min_size(
             pos2(root_rect.left(), root_rect.top() + y_off),
             Vec2::new(root_rect.width(), grad_h),
@@ -410,19 +574,17 @@ impl VideoPlayerApp {
         );
         paint_vertical_gradient(ui, grad_rect, top_col, Color32::TRANSPARENT);
 
-        let pad_x = 12.0_f32;
-        let header_h = 48.0_f32;
-        let content_left = root_rect.left() + pad_x;
-        let mut right_cursor = root_rect.right() - pad_x;
-        let header_center_y = root_rect.top() + y_off + header_h * 0.5;
+        let content_left = root_rect.left() + metrics.pad_x;
+        let mut right_cursor = root_rect.right() - metrics.pad_x;
+        let header_center_y = root_rect.top() + y_off + metrics.header_h * 0.5;
 
         // 1) Optional Clear button on far right.
         if matches!(
             status,
             MediaStatus::Ready { .. } | MediaStatus::Error { .. }
         ) {
-            let clear_w = 60.0_f32;
-            let clear_h = 30.0_f32;
+            let clear_w = 50.0_f32;
+            let clear_h = 24.0_f32;
             let clear_rect = Rect::from_min_size(
                 pos2(right_cursor - clear_w, header_center_y - clear_h * 0.5),
                 Vec2::new(clear_w, clear_h),
@@ -440,43 +602,45 @@ impl VideoPlayerApp {
             let bg = with_alpha(hover_brighten(BTN_NEUTRAL, resp.hovered()), alpha);
             let fg = with_alpha(TEXT_PRIMARY, alpha);
             ui.painter()
-                .rect_filled(clear_rect, CornerRadius::same(6), bg);
+                .rect_filled(clear_rect, CornerRadius::same(5), bg);
             ui.painter().text(
                 clear_rect.center(),
                 Align2::CENTER_CENTER,
                 "Clear",
-                FontId::proportional(13.0),
+                FontId::proportional(12.0),
                 fg,
             );
             if resp.clicked() {
                 self.shared.unload_video();
             }
-            right_cursor = clear_rect.left() - 12.0;
+            right_cursor = clear_rect.left() - 10.0;
         }
 
         // 2) Optional non-wrapping video specs to the left of Clear.
-        if let MediaStatus::Ready { metadata } = status {
+        if metrics.show_specs
+            && let MediaStatus::Ready { metadata } = status
+        {
             let specs = format_metadata_specs(metadata);
             let specs_color = with_alpha(TEXT_SECONDARY, alpha);
             let galley =
                 ui.painter()
-                    .layout_no_wrap(specs, FontId::proportional(12.0), specs_color);
+                    .layout_no_wrap(specs, FontId::proportional(11.5), specs_color);
             let specs_w = galley.size().x;
-            if right_cursor - specs_w > content_left + 120.0 {
+            if right_cursor - specs_w > content_left + 110.0 {
                 let specs_pos = pos2(
                     right_cursor - specs_w,
                     header_center_y - galley.size().y * 0.5,
                 );
                 ui.painter().galley(specs_pos, galley, specs_color);
-                right_cursor -= specs_w + 12.0;
+                right_cursor -= specs_w + 10.0;
             }
         }
 
         // 3) Truncated title in remaining left space.
-        let title_max_x = (right_cursor).max(content_left + 40.0);
+        let title_max_x = right_cursor.max(content_left + 32.0);
         let title_rect = Rect::from_min_max(
-            pos2(content_left, header_center_y - 12.0),
-            pos2(title_max_x, header_center_y + 12.0),
+            pos2(content_left, header_center_y - 11.0),
+            pos2(title_max_x, header_center_y + 11.0),
         );
         let (title_text, title_color) = match status {
             MediaStatus::Empty => ("No video loaded".to_string(), TEXT_MUTED),
@@ -491,6 +655,11 @@ impl VideoPlayerApp {
                 MUTE_ACTIVE,
             ),
         };
+        let title_size = if root_rect.width() < 280.0 {
+            12.5
+        } else {
+            13.5
+        };
         let mut title_ui = ui.new_child(
             UiBuilder::new()
                 .max_rect(title_rect)
@@ -500,7 +669,7 @@ impl VideoPlayerApp {
         title_ui.add(
             Label::new(
                 RichText::new(title_text)
-                    .size(14.5)
+                    .size(title_size)
                     .strong()
                     .color(with_alpha(title_color, alpha)),
             )
@@ -512,17 +681,20 @@ impl VideoPlayerApp {
             && self.dismissed_error.as_deref() != Some(message.as_str())
         {
             let banner_rect = Rect::from_min_max(
-                pos2(content_left, root_rect.top() + y_off + header_h + 4.0),
                 pos2(
-                    root_rect.right() - pad_x,
-                    root_rect.top() + y_off + header_h + 32.0,
+                    content_left,
+                    root_rect.top() + y_off + metrics.header_h + 2.0,
+                ),
+                pos2(
+                    root_rect.right() - metrics.pad_x,
+                    root_rect.top() + y_off + metrics.header_h + 28.0,
                 ),
             );
             ui.painter()
-                .rect_filled(banner_rect, CornerRadius::same(6), ERROR_BANNER_BG);
+                .rect_filled(banner_rect, CornerRadius::same(5), ERROR_BANNER_BG);
             let dismiss_rect = Rect::from_min_size(
-                pos2(banner_rect.right() - 68.0, banner_rect.top() + 3.0),
-                Vec2::new(62.0, banner_rect.height() - 6.0),
+                pos2(banner_rect.right() - 60.0, banner_rect.top() + 3.0),
+                Vec2::new(56.0, banner_rect.height() - 6.0),
             );
             let dismiss_resp = ui.interact(
                 dismiss_rect,
@@ -541,7 +713,7 @@ impl VideoPlayerApp {
                 dismiss_rect.center(),
                 Align2::CENTER_CENTER,
                 "Dismiss",
-                FontId::proportional(12.0),
+                FontId::proportional(11.5),
                 TEXT_PRIMARY,
             );
 
@@ -559,7 +731,7 @@ impl VideoPlayerApp {
             );
             err_ui.set_clip_rect(err_text_rect);
             err_ui
-                .add(Label::new(RichText::new(message).size(12.5).color(TEXT_PRIMARY)).truncate());
+                .add(Label::new(RichText::new(message).size(12.0).color(TEXT_PRIMARY)).truncate());
 
             if dismiss_resp.clicked() {
                 self.dismissed_error = Some(message.clone());
@@ -574,6 +746,7 @@ impl VideoPlayerApp {
         ui: &mut Ui,
         root_rect: Rect,
         status: &MediaStatus,
+        metrics: &ControlMetrics,
         setter: &ParamSetter<'_>,
     ) {
         let alpha = self.overlay_alpha;
@@ -588,7 +761,8 @@ impl VideoPlayerApp {
         let is_free_play = self.shared.params.mode.value() == PlaybackModeParam::FreePlay;
 
         let y_off = 8.0 * (1.0 - alpha);
-        let grad_h = 132.0_f32.min(root_rect.height() * 0.6);
+        let content_h = metrics.pad_bottom + metrics.btn + metrics.seek_gap_y + metrics.seek_row_h;
+        let grad_h = (content_h + 28.0).min(root_rect.height() * 0.58);
         let grad_rect = Rect::from_min_max(
             pos2(root_rect.left(), root_rect.bottom() - grad_h + y_off),
             pos2(root_rect.right(), root_rect.bottom() + y_off),
@@ -601,13 +775,11 @@ impl VideoPlayerApp {
         );
         paint_vertical_gradient(ui, grad_rect, Color32::TRANSPARENT, bottom_col);
 
-        let pad_x = 12.0_f32;
-        let pad_bottom = 12.0_f32;
-        let inner_left = root_rect.left() + pad_x;
-        let inner_right = (root_rect.right() - pad_x).max(inner_left + 120.0);
+        let inner_left = root_rect.left() + metrics.pad_x;
+        let inner_right = (root_rect.right() - metrics.pad_x).max(inner_left + 120.0);
 
-        let controls_y = root_rect.bottom() - pad_bottom - 44.0 + y_off;
-        let seek_y = controls_y - 12.0 - 20.0;
+        let controls_y = root_rect.bottom() - metrics.pad_bottom - metrics.btn + y_off;
+        let seek_y = controls_y - metrics.seek_gap_y - metrics.seek_row_h;
 
         // --- Row 1: Elapsed timestamp | Seek bar | Total duration ---
         let display_pos = if is_free_play {
@@ -628,41 +800,51 @@ impl VideoPlayerApp {
             }
         };
 
-        let ts_w = 80.0_f32;
-        let ts_gap = 12.0_f32;
-        let ts_font = FontId::monospace(13.5);
-        let elapsed_color = if duration_sec > 0.0 {
-            ACCENT_ORANGE
-        } else {
-            TEXT_MUTED
-        };
+        let elapsed_str = format_time_ms(display_pos);
         let duration_text = if duration_sec > 0.0 {
             format_time_ms(duration_sec)
         } else {
             "--:--.---".to_string()
         };
 
-        ui.painter().text(
-            pos2(inner_left + ts_w, seek_y + 10.0),
-            Align2::RIGHT_CENTER,
-            format_time_ms(display_pos),
-            ts_font.clone(),
-            with_alpha(elapsed_color, alpha),
-        );
-        ui.painter().text(
-            pos2(inner_right - ts_w, seek_y + 10.0),
-            Align2::LEFT_CENTER,
-            duration_text,
-            ts_font,
-            with_alpha(TEXT_SECONDARY, alpha),
-        );
+        if metrics.show_timestamps {
+            let ts_font_size = if metrics.btn >= 32.0 { 12.0 } else { 11.0 };
+            let ts_font = FontId::monospace(ts_font_size);
+            let elapsed_color = if duration_sec > 0.0 {
+                ACCENT_ORANGE
+            } else {
+                TEXT_MUTED
+            };
+            let seek_center_y = seek_y + metrics.seek_row_h * 0.5;
+            ui.painter().text(
+                pos2(inner_left + metrics.ts_w, seek_center_y),
+                Align2::RIGHT_CENTER,
+                &elapsed_str,
+                ts_font.clone(),
+                with_alpha(elapsed_color, alpha),
+            );
+            ui.painter().text(
+                pos2(inner_right - metrics.ts_w, seek_center_y),
+                Align2::LEFT_CENTER,
+                &duration_text,
+                ts_font,
+                with_alpha(TEXT_SECONDARY, alpha),
+            );
+        }
 
+        let track_left = if metrics.show_timestamps {
+            inner_left + metrics.ts_w + metrics.ts_gap
+        } else {
+            inner_left
+        };
+        let track_right = if metrics.show_timestamps {
+            (inner_right - metrics.ts_w - metrics.ts_gap).max(track_left + 24.0)
+        } else {
+            inner_right.max(track_left + 24.0)
+        };
         let track_outer = Rect::from_min_max(
-            pos2(inner_left + ts_w + ts_gap, seek_y),
-            pos2(
-                (inner_right - ts_w - ts_gap).max(inner_left + ts_w + ts_gap + 24.0),
-                seek_y + 20.0,
-            ),
+            pos2(track_left, seek_y),
+            pos2(track_right, seek_y + metrics.seek_row_h),
         );
         self.render_seek_bar(
             ui,
@@ -671,13 +853,19 @@ impl VideoPlayerApp {
             display_pos,
             duration_sec,
             alpha,
+            metrics,
+            (!metrics.show_timestamps).then(|| format!("{elapsed_str} / {duration_text}")),
         );
 
         // --- Row 2: Transport/Mode controls (left) & Mute/Volume knob (right) ---
         let mut x = inner_left;
+        let btn = metrics.btn;
+        let icon_scale = metrics.icon_scale();
+        let sq_radius = metrics.square_radius();
+        let circle_radius = metrics.circle_radius();
 
-        // 1. Open... button (96x44)
-        let open_rect = Rect::from_min_size(pos2(x, controls_y), Vec2::new(96.0, 44.0));
+        // 1. Open... button (text + icon in Standard; icon-only in Compact/Mini)
+        let open_rect = Rect::from_min_size(pos2(x, controls_y), Vec2::new(metrics.open_w, btn));
         let picker_busy = self.file_dialog_open.load(Ordering::Acquire);
         let open_resp = ui
             .interact(
@@ -704,28 +892,38 @@ impl VideoPlayerApp {
             TEXT_PRIMARY
         };
         ui.painter()
-            .rect_filled(open_rect, CornerRadius::same(8), with_alpha(open_bg, alpha));
-        paint_folder_icon(
-            ui,
-            pos2(open_rect.left() + 18.0, open_rect.center().y),
-            with_alpha(open_fg, alpha),
-        );
-        ui.painter().text(
-            pos2(open_rect.left() + 34.0, open_rect.center().y),
-            Align2::LEFT_CENTER,
-            "Open...",
-            FontId::proportional(14.0),
-            with_alpha(open_fg, alpha),
-        );
+            .rect_filled(open_rect, sq_radius, with_alpha(open_bg, alpha));
+        if metrics.open_show_text {
+            paint_folder_icon(
+                ui,
+                pos2(open_rect.left() + 15.0, open_rect.center().y),
+                icon_scale,
+                with_alpha(open_fg, alpha),
+            );
+            ui.painter().text(
+                pos2(open_rect.left() + 26.0, open_rect.center().y),
+                Align2::LEFT_CENTER,
+                "Open...",
+                FontId::proportional(12.5),
+                with_alpha(open_fg, alpha),
+            );
+        } else {
+            paint_folder_icon(
+                ui,
+                open_rect.center(),
+                icon_scale,
+                with_alpha(open_fg, alpha),
+            );
+        }
         if open_resp.clicked() && !picker_busy {
             self.spawn_file_picker();
         }
-        x += 96.0 + 12.0;
+        x += metrics.open_w + metrics.gap_group;
 
-        // 2. Play / Pause circular button (44x44)
+        // 2. Play / Pause circular button
         let can_transport = is_free_play && duration_sec > 0.0;
         let is_playing = is_free_play && self.shared.free_play_playing();
-        let play_rect = Rect::from_min_size(pos2(x, controls_y), Vec2::splat(44.0));
+        let play_rect = Rect::from_min_size(pos2(x, controls_y), Vec2::splat(btn));
         let play_tip = if !is_free_play {
             "Controlled by DAW transport — click Free-Play toggle for manual playback"
         } else if duration_sec <= 0.0 {
@@ -757,24 +955,31 @@ impl VideoPlayerApp {
         } else {
             (BTN_DISABLED_BG, BTN_DISABLED_FG)
         };
-        ui.painter().rect_filled(
-            play_rect,
-            CornerRadius::same(22),
-            with_alpha(play_bg, alpha),
-        );
+        ui.painter()
+            .rect_filled(play_rect, circle_radius, with_alpha(play_bg, alpha));
         if is_playing && can_transport {
-            paint_pause_icon(ui, play_rect.center(), with_alpha(play_fg, alpha));
+            paint_pause_icon(
+                ui,
+                play_rect.center(),
+                icon_scale,
+                with_alpha(play_fg, alpha),
+            );
         } else {
-            paint_play_icon(ui, play_rect.center(), with_alpha(play_fg, alpha));
+            paint_play_icon(
+                ui,
+                play_rect.center(),
+                icon_scale,
+                with_alpha(play_fg, alpha),
+            );
         }
         if can_transport && play_resp.clicked() {
             self.shared
                 .send_free_play_command(FreePlayCommand::SetPlaying(!is_playing));
         }
-        x += 44.0 + 8.0;
+        x += btn + metrics.gap_tight;
 
-        // 3. Stop circular button (44x44)
-        let stop_rect = Rect::from_min_size(pos2(x, controls_y), Vec2::splat(44.0));
+        // 3. Stop circular button
+        let stop_rect = Rect::from_min_size(pos2(x, controls_y), Vec2::splat(btn));
         let stop_tip = if can_transport {
             "Stop and rewind to 00:00.000"
         } else if !is_free_play {
@@ -804,22 +1009,24 @@ impl VideoPlayerApp {
         } else {
             (BTN_DISABLED_BG, BTN_DISABLED_FG)
         };
-        ui.painter().rect_filled(
-            stop_rect,
-            CornerRadius::same(22),
-            with_alpha(stop_bg, alpha),
+        ui.painter()
+            .rect_filled(stop_rect, circle_radius, with_alpha(stop_bg, alpha));
+        paint_stop_icon(
+            ui,
+            stop_rect.center(),
+            icon_scale,
+            with_alpha(stop_fg, alpha),
         );
-        paint_stop_icon(ui, stop_rect.center(), with_alpha(stop_fg, alpha));
         if can_transport && stop_resp.clicked() {
             self.free_play_scrub_sec = 0.0;
             self.last_sent_scrub_sec = 0.0;
             self.scrubbing = false;
             self.shared.send_free_play_command(FreePlayCommand::Stop);
         }
-        x += 44.0 + 12.0;
+        x += btn + metrics.gap_group;
 
-        // 4. Free-Play toggle button (44x44)
-        let fp_rect = Rect::from_min_size(pos2(x, controls_y), Vec2::splat(44.0));
+        // 4. Free-Play toggle button
+        let fp_rect = Rect::from_min_size(pos2(x, controls_y), Vec2::splat(btn));
         let fp_tip = if is_free_play {
             "Free-Play (on) — click to lock to DAW Sync"
         } else {
@@ -847,8 +1054,8 @@ impl VideoPlayerApp {
             )
         };
         ui.painter()
-            .rect_filled(fp_rect, CornerRadius::same(8), with_alpha(fp_bg, alpha));
-        paint_freeplay_icon(ui, fp_rect.center(), with_alpha(fp_fg, alpha));
+            .rect_filled(fp_rect, sq_radius, with_alpha(fp_bg, alpha));
+        paint_freeplay_icon(ui, fp_rect.center(), icon_scale, with_alpha(fp_fg, alpha));
         if fp_resp.clicked() {
             let next = if is_free_play {
                 PlaybackModeParam::DawSync
@@ -859,10 +1066,10 @@ impl VideoPlayerApp {
             setter.set_parameter(&self.shared.params.mode, next);
             setter.end_set_parameter(&self.shared.params.mode);
         }
-        x += 44.0 + 8.0;
+        x += btn + metrics.gap_tight;
 
-        // 5. Loop toggle button (44x44)
-        let loop_rect = Rect::from_min_size(pos2(x, controls_y), Vec2::splat(44.0));
+        // 5. Loop toggle button
+        let loop_rect = Rect::from_min_size(pos2(x, controls_y), Vec2::splat(btn));
         let loop_enabled = self.shared.params.free_play_loop.value();
         let loop_tip = if loop_enabled {
             "Loop (on)"
@@ -891,8 +1098,13 @@ impl VideoPlayerApp {
             )
         };
         ui.painter()
-            .rect_filled(loop_rect, CornerRadius::same(8), with_alpha(loop_bg, alpha));
-        paint_loop_icon(ui, loop_rect.center(), with_alpha(loop_fg, alpha));
+            .rect_filled(loop_rect, sq_radius, with_alpha(loop_bg, alpha));
+        paint_loop_icon(
+            ui,
+            loop_rect.center(),
+            icon_scale,
+            with_alpha(loop_fg, alpha),
+        );
         if loop_resp.clicked() {
             setter.begin_set_parameter(&self.shared.params.free_play_loop);
             setter.set_parameter(&self.shared.params.free_play_loop, !loop_enabled);
@@ -900,11 +1112,10 @@ impl VideoPlayerApp {
         }
 
         // --- Right side: Mute button + Rotary Volume Knob ---
-        let knob_rect =
-            Rect::from_min_size(pos2(inner_right - 44.0, controls_y), Vec2::splat(44.0));
+        let knob_rect = Rect::from_min_size(pos2(inner_right - btn, controls_y), Vec2::splat(btn));
         let mute_rect = Rect::from_min_size(
-            pos2(knob_rect.left() - 8.0 - 44.0, controls_y),
-            Vec2::splat(44.0),
+            pos2(knob_rect.left() - metrics.gap_tight - btn, controls_y),
+            Vec2::splat(btn),
         );
 
         let muted = self.shared.params.video_mute.value();
@@ -917,22 +1128,20 @@ impl VideoPlayerApp {
             .on_hover_text(if muted { "Unmute (Muted)" } else { "Mute" });
         if mute_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            ui.painter().rect_filled(
-                mute_rect,
-                CornerRadius::same(8),
-                with_alpha(BTN_NEUTRAL, alpha * 0.65),
-            );
+            ui.painter()
+                .rect_filled(mute_rect, sq_radius, with_alpha(BTN_NEUTRAL, alpha * 0.65));
         }
-        paint_mute_icon(ui, mute_rect.center(), muted, alpha);
+        paint_mute_icon(ui, mute_rect.center(), icon_scale, muted, alpha);
         if mute_resp.clicked() {
             setter.begin_set_parameter(&self.shared.params.video_mute);
             setter.set_parameter(&self.shared.params.video_mute, !muted);
             setter.end_set_parameter(&self.shared.params.video_mute);
         }
 
-        self.render_volume_knob(ui, knob_rect, muted, alpha, setter);
+        self.render_volume_knob(ui, knob_rect, muted, alpha, metrics, setter);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_seek_bar(
         &mut self,
         ui: &mut Ui,
@@ -941,6 +1150,8 @@ impl VideoPlayerApp {
         display_pos: f64,
         duration_sec: f64,
         alpha: f32,
+        metrics: &ControlMetrics,
+        compact_time_tip: Option<String>,
     ) {
         let interactive = is_free_play && duration_sec > 0.0;
         let resp = ui.interact(
@@ -949,9 +1160,18 @@ impl VideoPlayerApp {
             Sense::click_and_drag(),
         );
 
-        let inset = 7.0_f32;
-        let rail_left = track_outer.left() + inset;
-        let rail_right = (track_outer.right() - inset).max(rail_left + 1.0);
+        let thumb_base = if metrics.btn >= 32.0 {
+            5.5_f32
+        } else {
+            4.5_f32
+        };
+        let rail_half_h = if metrics.btn >= 32.0 {
+            1.75_f32
+        } else {
+            1.5_f32
+        };
+        let rail_left = track_outer.left() + thumb_base;
+        let rail_right = (track_outer.right() - thumb_base).max(rail_left + 1.0);
         let rail_width = rail_right - rail_left;
         let center_y = track_outer.center().y;
 
@@ -989,9 +1209,17 @@ impl VideoPlayerApp {
                 self.shared
                     .send_free_play_command(FreePlayCommand::Seek(Seconds::clamped(target_sec)));
             }
+            if let Some(time_tip) = compact_time_tip {
+                resp.clone().on_hover_text(time_tip);
+            }
         } else if !is_free_play && duration_sec > 0.0 {
-            resp.clone()
-                .on_hover_text("Timeline follows DAW transport — enable Free-Play to scrub");
+            let tip = match compact_time_tip {
+                Some(t) => format!("{t}  ·  DAW Sync active (enable Free-Play to scrub)"),
+                None => "Timeline follows DAW transport — enable Free-Play to scrub".to_string(),
+            };
+            resp.clone().on_hover_text(tip);
+        } else if let Some(time_tip) = compact_time_tip {
+            resp.clone().on_hover_text(time_tip);
         }
 
         let live_pos = if interactive && self.scrubbing {
@@ -1007,8 +1235,8 @@ impl VideoPlayerApp {
         let thumb_x = rail_left + rail_width * frac;
 
         let rail_rect = Rect::from_min_max(
-            pos2(rail_left, center_y - 2.0),
-            pos2(rail_right, center_y + 2.0),
+            pos2(rail_left, center_y - rail_half_h),
+            pos2(rail_right, center_y + rail_half_h),
         );
         let painter = ui.painter();
         painter.rect_filled(
@@ -1019,8 +1247,8 @@ impl VideoPlayerApp {
 
         if frac > 0.0 {
             let fill_rect = Rect::from_min_max(
-                pos2(rail_left, center_y - 2.0),
-                pos2(thumb_x.max(rail_left), center_y + 2.0),
+                pos2(rail_left, center_y - rail_half_h),
+                pos2(thumb_x.max(rail_left), center_y + rail_half_h),
             );
             painter.rect_filled(
                 fill_rect,
@@ -1030,9 +1258,9 @@ impl VideoPlayerApp {
         }
 
         let thumb_radius = if interactive && (resp.hovered() || resp.dragged()) {
-            8.0
+            thumb_base + 1.0
         } else {
-            7.0
+            thumb_base
         };
         let thumb_color = if duration_sec > 0.0 {
             hover_brighten(
@@ -1055,6 +1283,7 @@ impl VideoPlayerApp {
         rect: Rect,
         muted: bool,
         alpha: f32,
+        metrics: &ControlMetrics,
         setter: &ParamSetter<'_>,
     ) {
         let param = &self.shared.params.video_gain_db;
@@ -1118,20 +1347,21 @@ impl VideoPlayerApp {
         }
 
         let c = rect.center();
-        let arc_r = 16.0_f32;
+        let arc_r = metrics.knob_arc_r;
+        let dial_r = metrics.knob_dial_r;
+        let arc_stroke = metrics.knob_stroke;
         let start_angle = 0.75 * PI; // 135 deg (bottom-left)
         let sweep = 1.5 * PI; // 270 deg clockwise
         let value_angle = start_angle + norm * sweep;
 
-        // Track background arc + active arc.
         paint_arc(
             ui,
             c,
             arc_r,
             start_angle,
             start_angle + sweep,
-            28,
-            Stroke::new(3.0, with_alpha(TRACK_BG, alpha)),
+            24,
+            Stroke::new(arc_stroke, with_alpha(TRACK_BG, alpha)),
         );
         if norm > 0.005 {
             let active_arc = if muted {
@@ -1139,7 +1369,7 @@ impl VideoPlayerApp {
             } else {
                 TEXT_SECONDARY
             };
-            let segs = ((norm * 28.0).ceil() as usize).max(2);
+            let segs = ((norm * 24.0).ceil() as usize).max(2);
             paint_arc(
                 ui,
                 c,
@@ -1147,19 +1377,21 @@ impl VideoPlayerApp {
                 start_angle,
                 value_angle,
                 segs,
-                Stroke::new(3.0, with_alpha(active_arc, alpha)),
+                Stroke::new(arc_stroke, with_alpha(active_arc, alpha)),
             );
         }
 
-        // Center dial circle + radial indicator line.
         let dial_color = hover_brighten(BTN_NEUTRAL, resp.hovered() || self.knob_dragging);
         ui.painter()
-            .circle_filled(c, 11.0, with_alpha(dial_color, alpha));
+            .circle_filled(c, dial_r, with_alpha(dial_color, alpha));
 
         let dir = Vec2::new(value_angle.cos(), value_angle.sin());
         ui.painter().line_segment(
-            [c + dir * 4.0, c + dir * 10.0],
-            Stroke::new(2.0, with_alpha(TEXT_PRIMARY, alpha)),
+            [c + dir * (dial_r * 0.35), c + dir * (dial_r * 0.90)],
+            Stroke::new(
+                (1.6 * metrics.icon_scale()).max(1.25),
+                with_alpha(TEXT_PRIMARY, alpha),
+            ),
         );
     }
 }
@@ -1185,6 +1417,7 @@ impl NiceEguiApp for VideoPlayerApp {
         self.gui_context = None;
         self.last_uploaded_gen = 0;
         self.last_viewport_hint = (0, 0);
+        self.pending_viewport_hint = None;
         self.knob_dragging = false;
         self.scrubbing = false;
         self.overlay_alpha = 1.0;
@@ -1251,9 +1484,10 @@ impl NiceEguiApp for VideoPlayerApp {
             .min_size(Vec2::new(MIN_EDITOR_WIDTH, MIN_EDITOR_HEIGHT))
             .show(ui, |ui| {
                 let root_rect = ui.max_rect();
-                self.render_video_canvas(ui, root_rect, &status);
-                self.render_top_overlay(ui, root_rect, &status);
-                self.render_bottom_overlay(ui, root_rect, &status, &setter);
+                let metrics = ControlMetrics::for_width(root_rect.width());
+                self.render_video_canvas(ui, root_rect, &status, &metrics);
+                self.render_top_overlay(ui, root_rect, &status, &metrics);
+                self.render_bottom_overlay(ui, root_rect, &status, &metrics, &setter);
             });
     }
 
@@ -1271,6 +1505,7 @@ impl NiceEguiApp for VideoPlayerApp {
         self.texture = None;
         self.egui_ctx = None;
         self.gui_context = None;
+        self.pending_viewport_hint = None;
         self.knob_dragging = false;
         self.scrubbing = false;
         self.host_size_sync = HostSizeSync::Idle;
@@ -1309,44 +1544,46 @@ fn paint_arc(
         .add(Shape::Path(PathShape::line(points, stroke)));
 }
 
-fn paint_folder_icon(ui: &Ui, center: egui::Pos2, color: Color32) {
-    let pts = vec![
-        pos2(center.x - 6.0, center.y + 4.0),
-        pos2(center.x - 6.0, center.y - 4.0),
-        pos2(center.x - 2.0, center.y - 4.0),
-        pos2(center.x, center.y - 2.0),
-        pos2(center.x + 6.0, center.y - 2.0),
-        pos2(center.x + 6.0, center.y + 4.0),
+fn paint_folder_icon(ui: &Ui, center: egui::Pos2, scale: f32, color: Color32) {
+    let s = 0.90 * scale;
+    let closed = vec![
+        pos2(center.x - 6.0 * s, center.y + 4.0 * s),
+        pos2(center.x - 6.0 * s, center.y - 4.0 * s),
+        pos2(center.x - 2.0 * s, center.y - 4.0 * s),
+        pos2(center.x, center.y - 2.0 * s),
+        pos2(center.x + 6.0 * s, center.y - 2.0 * s),
+        pos2(center.x + 6.0 * s, center.y + 4.0 * s),
+        pos2(center.x - 6.0 * s, center.y + 4.0 * s),
     ];
-    let mut closed = pts;
-    closed.push(pos2(center.x - 6.0, center.y + 4.0));
     ui.painter().add(Shape::Path(PathShape::line(
         closed,
-        Stroke::new(1.5, color),
+        Stroke::new((1.4 * scale).max(1.1), color),
     )));
 }
 
-fn paint_play_icon(ui: &Ui, center: egui::Pos2, color: Color32) {
-    let offset = 1.5;
+fn paint_play_icon(ui: &Ui, center: egui::Pos2, scale: f32, color: Color32) {
+    let s = scale;
+    let offset = 1.2 * s;
     ui.painter().add(Shape::convex_polygon(
         vec![
-            pos2(center.x - 5.0 + offset, center.y - 6.5),
-            pos2(center.x + 6.5 + offset, center.y),
-            pos2(center.x - 5.0 + offset, center.y + 6.5),
+            pos2(center.x - 4.0 * s + offset, center.y - 5.2 * s),
+            pos2(center.x + 5.2 * s + offset, center.y),
+            pos2(center.x - 4.0 * s + offset, center.y + 5.2 * s),
         ],
         color,
         Stroke::NONE,
     ));
 }
 
-fn paint_pause_icon(ui: &Ui, center: egui::Pos2, color: Color32) {
+fn paint_pause_icon(ui: &Ui, center: egui::Pos2, scale: f32, color: Color32) {
+    let s = scale;
     let left_bar = Rect::from_min_max(
-        pos2(center.x - 5.0, center.y - 6.0),
-        pos2(center.x - 1.5, center.y + 6.0),
+        pos2(center.x - 4.0 * s, center.y - 4.8 * s),
+        pos2(center.x - 1.2 * s, center.y + 4.8 * s),
     );
     let right_bar = Rect::from_min_max(
-        pos2(center.x + 1.5, center.y - 6.0),
-        pos2(center.x + 5.0, center.y + 6.0),
+        pos2(center.x + 1.2 * s, center.y - 4.8 * s),
+        pos2(center.x + 4.0 * s, center.y + 4.8 * s),
     );
     ui.painter()
         .rect_filled(left_bar, CornerRadius::same(1), color);
@@ -1354,78 +1591,79 @@ fn paint_pause_icon(ui: &Ui, center: egui::Pos2, color: Color32) {
         .rect_filled(right_bar, CornerRadius::same(1), color);
 }
 
-fn paint_stop_icon(ui: &Ui, center: egui::Pos2, color: Color32) {
-    let sq = Rect::from_center_size(center, Vec2::splat(10.0));
+fn paint_stop_icon(ui: &Ui, center: egui::Pos2, scale: f32, color: Color32) {
+    let sq = Rect::from_center_size(center, Vec2::splat(8.0 * scale));
     ui.painter().rect_filled(sq, CornerRadius::same(2), color);
 }
 
-fn paint_freeplay_icon(ui: &Ui, center: egui::Pos2, color: Color32) {
+fn paint_freeplay_icon(ui: &Ui, center: egui::Pos2, scale: f32, color: Color32) {
+    let s = scale;
     ui.painter()
-        .circle_stroke(center, 7.5, Stroke::new(1.6, color));
+        .circle_stroke(center, 6.2 * s, Stroke::new((1.4 * s).max(1.1), color));
     ui.painter().add(Shape::convex_polygon(
         vec![
-            pos2(center.x - 1.8, center.y - 3.2),
-            pos2(center.x + 3.2, center.y),
-            pos2(center.x - 1.8, center.y + 3.2),
+            pos2(center.x - 1.5 * s, center.y - 2.6 * s),
+            pos2(center.x + 2.6 * s, center.y),
+            pos2(center.x - 1.5 * s, center.y + 2.6 * s),
         ],
         color,
         Stroke::NONE,
     ));
 }
 
-fn paint_loop_icon(ui: &Ui, center: egui::Pos2, color: Color32) {
-    let stroke = Stroke::new(1.6, color);
+fn paint_loop_icon(ui: &Ui, center: egui::Pos2, scale: f32, color: Color32) {
+    let s = scale;
+    let stroke = Stroke::new((1.4 * s).max(1.1), color);
     let top_pts = vec![
-        pos2(center.x - 6.0, center.y - 1.0),
-        pos2(center.x - 6.0, center.y - 3.0),
-        pos2(center.x - 3.5, center.y - 5.0),
-        pos2(center.x + 5.0, center.y - 5.0),
+        pos2(center.x - 5.0 * s, center.y - 0.8 * s),
+        pos2(center.x - 5.0 * s, center.y - 2.5 * s),
+        pos2(center.x - 2.8 * s, center.y - 4.2 * s),
+        pos2(center.x + 4.2 * s, center.y - 4.2 * s),
     ];
     let bot_pts = vec![
-        pos2(center.x + 6.0, center.y + 1.0),
-        pos2(center.x + 6.0, center.y + 3.0),
-        pos2(center.x + 3.5, center.y + 5.0),
-        pos2(center.x - 5.0, center.y + 5.0),
+        pos2(center.x + 5.0 * s, center.y + 0.8 * s),
+        pos2(center.x + 5.0 * s, center.y + 2.5 * s),
+        pos2(center.x + 2.8 * s, center.y + 4.2 * s),
+        pos2(center.x - 4.2 * s, center.y + 4.2 * s),
     ];
     ui.painter()
         .add(Shape::Path(PathShape::line(top_pts, stroke)));
     ui.painter()
         .add(Shape::Path(PathShape::line(bot_pts, stroke)));
-    // Top-right arrowhead
     ui.painter().add(Shape::Path(PathShape::line(
         vec![
-            pos2(center.x + 2.5, center.y - 7.5),
-            pos2(center.x + 5.0, center.y - 5.0),
-            pos2(center.x + 2.5, center.y - 2.5),
+            pos2(center.x + 2.1 * s, center.y - 6.2 * s),
+            pos2(center.x + 4.2 * s, center.y - 4.2 * s),
+            pos2(center.x + 2.1 * s, center.y - 2.2 * s),
         ],
         stroke,
     )));
-    // Bottom-left arrowhead
     ui.painter().add(Shape::Path(PathShape::line(
         vec![
-            pos2(center.x - 2.5, center.y + 2.5),
-            pos2(center.x - 5.0, center.y + 5.0),
-            pos2(center.x - 2.5, center.y + 7.5),
+            pos2(center.x - 2.1 * s, center.y + 2.2 * s),
+            pos2(center.x - 4.2 * s, center.y + 4.2 * s),
+            pos2(center.x - 2.1 * s, center.y + 6.2 * s),
         ],
         stroke,
     )));
 }
 
-fn paint_mute_icon(ui: &Ui, center: egui::Pos2, muted: bool, alpha: f32) {
+fn paint_mute_icon(ui: &Ui, center: egui::Pos2, scale: f32, muted: bool, alpha: f32) {
+    let s = scale;
     let speaker_color = if muted {
         with_alpha(TEXT_MUTED, alpha)
     } else {
         with_alpha(TEXT_PRIMARY, alpha)
     };
-    let speaker_origin = pos2(center.x - 2.0, center.y);
+    let origin = pos2(center.x - 1.6 * s, center.y);
     ui.painter().add(Shape::convex_polygon(
         vec![
-            pos2(speaker_origin.x - 5.0, speaker_origin.y - 2.2),
-            pos2(speaker_origin.x - 2.0, speaker_origin.y - 2.2),
-            pos2(speaker_origin.x + 2.0, speaker_origin.y - 5.2),
-            pos2(speaker_origin.x + 2.0, speaker_origin.y + 5.2),
-            pos2(speaker_origin.x - 2.0, speaker_origin.y + 2.2),
-            pos2(speaker_origin.x - 5.0, speaker_origin.y + 2.2),
+            pos2(origin.x - 4.2 * s, origin.y - 1.8 * s),
+            pos2(origin.x - 1.6 * s, origin.y - 1.8 * s),
+            pos2(origin.x + 1.6 * s, origin.y - 4.4 * s),
+            pos2(origin.x + 1.6 * s, origin.y + 4.4 * s),
+            pos2(origin.x - 1.6 * s, origin.y + 1.8 * s),
+            pos2(origin.x - 4.2 * s, origin.y + 1.8 * s),
         ],
         speaker_color,
         Stroke::NONE,
@@ -1433,26 +1671,43 @@ fn paint_mute_icon(ui: &Ui, center: egui::Pos2, muted: bool, alpha: f32) {
 
     if muted {
         let x_col = with_alpha(MUTE_ACTIVE, alpha);
-        let x_c = pos2(speaker_origin.x + 6.5, speaker_origin.y);
+        let x_c = pos2(origin.x + 5.2 * s, origin.y);
+        let sw = (1.5 * s).max(1.1);
         ui.painter().line_segment(
             [
-                pos2(x_c.x - 2.8, x_c.y - 2.8),
-                pos2(x_c.x + 2.8, x_c.y + 2.8),
+                pos2(x_c.x - 2.2 * s, x_c.y - 2.2 * s),
+                pos2(x_c.x + 2.2 * s, x_c.y + 2.2 * s),
             ],
-            Stroke::new(1.8, x_col),
+            Stroke::new(sw, x_col),
         );
         ui.painter().line_segment(
             [
-                pos2(x_c.x - 2.8, x_c.y + 2.8),
-                pos2(x_c.x + 2.8, x_c.y - 2.8),
+                pos2(x_c.x - 2.2 * s, x_c.y + 2.2 * s),
+                pos2(x_c.x + 2.2 * s, x_c.y - 2.2 * s),
             ],
-            Stroke::new(1.8, x_col),
+            Stroke::new(sw, x_col),
         );
     } else {
-        let wave_stroke = Stroke::new(1.5, speaker_color);
-        let arc_origin = pos2(speaker_origin.x + 1.5, speaker_origin.y);
-        paint_arc(ui, arc_origin, 4.0, -TAU / 8.0, TAU / 8.0, 8, wave_stroke);
-        paint_arc(ui, arc_origin, 7.2, -TAU / 7.0, TAU / 7.0, 10, wave_stroke);
+        let wave_stroke = Stroke::new((1.3 * s).max(1.0), speaker_color);
+        let arc_origin = pos2(origin.x + 1.2 * s, origin.y);
+        paint_arc(
+            ui,
+            arc_origin,
+            3.3 * s,
+            -TAU / 8.0,
+            TAU / 8.0,
+            8,
+            wave_stroke,
+        );
+        paint_arc(
+            ui,
+            arc_origin,
+            5.8 * s,
+            -TAU / 7.0,
+            TAU / 7.0,
+            10,
+            wave_stroke,
+        );
     }
 }
 

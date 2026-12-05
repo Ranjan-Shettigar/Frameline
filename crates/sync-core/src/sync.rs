@@ -305,25 +305,47 @@ impl SyncController {
                     play_after: self.free_play_playing,
                 }
             }
-            FreePlayCommand::SetPlaying(playing) => {
-                if playing
-                    && self
-                        .media_duration
-                        .is_some_and(|dur| self.free_play_pos >= dur)
-                {
-                    self.free_play_pos = Seconds::ZERO;
-                }
-                self.free_play_playing = playing;
-                if self.mode == PlaybackMode::FreePlay {
-                    self.epoch = self.epoch.next();
-                    self.free_play_needs_seek = false;
-                } else {
+            FreePlayCommand::SetPlaying(false) => {
+                // Warm pause: keep the decoder position and epoch so resuming needs no seek.
+                self.free_play_playing = false;
+                if self.mode != PlaybackMode::FreePlay {
                     self.free_play_needs_seek = true;
                 }
-                SyncAction::Seek {
-                    target: self.free_play_pos,
+                SyncAction::Paused {
+                    position: self.free_play_pos,
                     epoch: self.epoch,
-                    play_after: self.free_play_playing,
+                }
+            }
+            FreePlayCommand::SetPlaying(true) => {
+                let at_eof = self
+                    .media_duration
+                    .is_some_and(|dur| self.free_play_pos >= dur);
+                if at_eof {
+                    self.free_play_pos = Seconds::ZERO;
+                }
+                self.free_play_playing = true;
+                if self.mode != PlaybackMode::FreePlay {
+                    self.free_play_needs_seek = true;
+                    return SyncAction::Paused {
+                        position: self.free_play_pos,
+                        epoch: self.epoch,
+                    };
+                }
+                if at_eof || self.free_play_needs_seek {
+                    self.epoch = self.epoch.next();
+                    self.free_play_needs_seek = false;
+                    SyncAction::Seek {
+                        target: self.free_play_pos,
+                        epoch: self.epoch,
+                        play_after: true,
+                    }
+                } else {
+                    // Warm resume on the same epoch: buffers are already primed at this position.
+                    SyncAction::ContinuePlaying {
+                        target: self.free_play_pos,
+                        drift_sec: 0.0,
+                        epoch: self.epoch,
+                    }
                 }
             }
             FreePlayCommand::Stop => {
@@ -366,6 +388,24 @@ impl SyncController {
         let (hard_thresh, scrub_thresh) = self.config.effective_thresholds();
 
         if !transport.playing {
+            // Warm pause: a normal host stop at the expected position keeps decoder state.
+            let stop_tol = scrub_thresh.max(block_dt * 2.0);
+            let warm_pause = self.was_playing
+                && !self.in_preroll
+                && !self.needs_initial_seek
+                && self
+                    .expected_daw_pos
+                    .is_some_and(|exp| (target.as_f64() - exp.as_f64()).abs() < stop_tol);
+            if warm_pause {
+                self.was_playing = false;
+                self.expected_daw_pos = None;
+                self.last_paused_seek_pos = Some(target);
+                return SyncAction::Paused {
+                    position: target,
+                    epoch: self.epoch,
+                };
+            }
+
             let needs_stop_seek = self.was_playing
                 || self.in_preroll
                 || self.needs_initial_seek
@@ -398,6 +438,24 @@ impl SyncController {
 
             return SyncAction::Paused {
                 position: target,
+                epoch: self.epoch,
+            };
+        }
+
+        // Warm resume: playback restarts where the last pause landed, so no seek is needed.
+        let warm_resume = !self.was_playing
+            && !self.in_preroll
+            && !self.needs_initial_seek
+            && self
+                .last_paused_seek_pos
+                .is_some_and(|p| (target.as_f64() - p.as_f64()).abs() < scrub_thresh);
+        if warm_resume {
+            self.was_playing = true;
+            self.last_paused_seek_pos = None;
+            self.expected_daw_pos = Some(target.saturating_add(block_dt));
+            return SyncAction::ContinuePlaying {
+                target,
+                drift_sec: 0.0,
                 epoch: self.epoch,
             };
         }

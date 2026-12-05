@@ -390,11 +390,23 @@ impl Plugin for VideoPlayerPlugin {
         };
         let muted = self.shared.params.video_mute.value();
 
+        // Timeline sample index of the first sample in this block, used to lock audio to the
+        // DAW/Free-Play position by timestamp instead of by arrival order.
+        let playhead_sec = match action {
+            SyncAction::ContinuePlaying { target, .. } | SyncAction::Seek { target, .. } => {
+                target.as_f64()
+            }
+            SyncAction::Paused { position, .. } => position.as_f64(),
+            SyncAction::HoldPreRoll { .. } => 0.0,
+        };
+        let playhead_samples = (playhead_sec * self.sample_rate.as_f64()).round() as i64;
+
         self.audio_output.render_buffer(
             buffer,
             self.audio_rx.as_mut(),
             active_epoch,
             should_play_audio,
+            playhead_samples,
             &self.shared.params.video_gain_db,
             muted,
         );
@@ -502,7 +514,7 @@ fn build_graphics_config() -> nice_plug_egui::GraphicsConfig {
     let wgpu_options = egui_wgpu::WgpuConfiguration {
         surface: egui_wgpu::SurfaceConfig {
             present_mode: egui_wgpu::wgpu::PresentMode::AutoNoVsync,
-            desired_maximum_frame_latency: Some(1),
+            desired_maximum_frame_latency: Some(2),
         },
         wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(setup),
         ..Default::default()
