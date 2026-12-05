@@ -3,7 +3,9 @@
 
 use crate::SharedPluginState;
 use crate::drop_target::{DropTargetGuard, query_parent_and_child_client_sizes};
-use crate::params::{MIN_EDITOR_HEIGHT, MIN_EDITOR_WIDTH, PlaybackModeParam};
+use crate::params::{
+    MAX_EDITOR_HEIGHT, MAX_EDITOR_WIDTH, MIN_EDITOR_HEIGHT, MIN_EDITOR_WIDTH, PlaybackModeParam,
+};
 use egui::{
     Align2, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Image, Key as EguiKey, Label,
     Mesh, Rect, RichText, Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
@@ -12,7 +14,6 @@ use egui::{
 use nice_plug::context::gui::GuiContext;
 use nice_plug::prelude::*;
 use nice_plug_egui::baseview::{HandlerError, WindowSize};
-use nice_plug_egui::resizable_window::ResizableWindow;
 use nice_plug_egui::{Frame, Key as BaseviewKey, KeyCapture, NiceEguiApp};
 use raw_window_handle::HasWindowHandle;
 use std::f32::consts::{PI, TAU};
@@ -51,6 +52,21 @@ const CLEAR_HOVER_FG: Color32 = Color32::from_rgb(0xff, 0x3b, 0x3b);
 const MUTE_ACTIVE: Color32 = Color32::from_rgb(0xe0, 0x5a, 0x5a);
 const TOOLTIP_BG: Color32 = Color32::from_rgb(0x0b, 0x0d, 0x0f);
 const ERROR_BANNER_BG: Color32 = Color32::from_rgb(0x5a, 0x18, 0x18);
+const KNOB_WHITE: Color32 = Color32::WHITE;
+const KNOB_GREEN: Color32 = Color32::from_rgb(0x3d, 0xd6, 0x8c);
+const KNOB_YELLOW: Color32 = Color32::from_rgb(0xff, 0xd2, 0x3f);
+const KNOB_RED: Color32 = Color32::from_rgb(0xff, 0x3b, 0x3b);
+
+// Industry-standard pro-audio gain color stops across [-60 dB, +12 dB] (72 dB span):
+// White (-60..-36 dB) -> Green (-12..0 dB unity) -> Yellow (+6 dB boost) -> Red (+12 dB max).
+const VOLUME_COLOR_STOPS: [(f32, Color32); 6] = [
+    (0.0, KNOB_WHITE),          // -60 dB
+    (24.0 / 72.0, KNOB_WHITE),  // -36 dB
+    (48.0 / 72.0, KNOB_GREEN),  // -12 dB
+    (60.0 / 72.0, KNOB_GREEN),  //   0 dB
+    (66.0 / 72.0, KNOB_YELLOW), //  +6 dB
+    (1.0, KNOB_RED),            // +12 dB
+];
 
 // Pre-multiplied RGBA constants for frosted glass pill controls and seek bar layers.
 const GLASS_FILL: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 20); // rgba(255,255,255,0.08)
@@ -88,8 +104,7 @@ struct ControlMetrics {
     seek_row_h: f32,
     show_side_buttons: bool,
     show_side_times: bool,
-    side_time_font: f32,
-    center_time_font: f32,
+    time_font: f32,
     center_time_pad_x: f32,
     knob_arc_r: f32,
     knob_stroke: f32,
@@ -100,50 +115,48 @@ struct ControlMetrics {
 
 impl ControlMetrics {
     fn for_size(width: f32, height: f32) -> Self {
-        let height_pad = (height * 0.058).clamp(8.0, 36.0);
-        let mut metrics = if width >= 540.0 {
+        let height_pad = (height * 0.052).clamp(8.0, 32.0);
+        let mut metrics = if width >= 520.0 {
             Self {
                 pad_x: 16.0,
                 pad_bottom: height_pad,
-                btn: 34.0,
-                pill_pad: 3.0,
+                btn: 28.0,
+                pill_pad: 2.5,
                 pill_btn_gap: 2.0,
-                sep_margin: 4.0,
-                sep_h: 20.0,
-                row_gap_y: 12.0,
-                seek_row_h: 20.0,
+                sep_margin: 3.5,
+                sep_h: 16.0,
+                row_gap_y: 10.0,
+                seek_row_h: 16.0,
                 show_side_buttons: true,
                 show_side_times: true,
-                side_time_font: 14.0,
-                center_time_font: 18.0,
-                center_time_pad_x: 10.0,
-                knob_arc_r: 12.2,
-                knob_stroke: 2.4,
-                header_h: 44.0,
+                time_font: 13.0,
+                center_time_pad_x: 9.0,
+                knob_arc_r: 10.8,
+                knob_stroke: 2.2,
+                header_h: 40.0,
                 show_specs: true,
                 show_clear_text: true,
             }
-        } else if width >= 340.0 {
+        } else if width >= 300.0 {
             Self {
                 pad_x: 10.0,
-                pad_bottom: height_pad.min(22.0),
-                btn: 34.0,
-                pill_pad: 3.0,
+                pad_bottom: height_pad.min(20.0),
+                btn: 28.0,
+                pill_pad: 2.5,
                 pill_btn_gap: 1.5,
                 sep_margin: 2.5,
-                sep_h: 18.0,
-                row_gap_y: 9.0,
-                seek_row_h: 18.0,
-                show_side_buttons: true,
+                sep_h: 16.0,
+                row_gap_y: 8.0,
+                seek_row_h: 16.0,
+                show_side_buttons: width >= 330.0,
                 show_side_times: false,
-                side_time_font: 12.5,
-                center_time_font: if width >= 430.0 { 16.5 } else { 14.5 },
-                center_time_pad_x: if width >= 430.0 { 8.0 } else { 5.0 },
-                knob_arc_r: 12.2,
-                knob_stroke: 2.4,
-                header_h: 38.0,
+                time_font: 12.5,
+                center_time_pad_x: if width >= 400.0 { 7.0 } else { 5.0 },
+                knob_arc_r: 10.8,
+                knob_stroke: 2.2,
+                header_h: 34.0,
                 show_specs: false,
-                show_clear_text: width >= 360.0,
+                show_clear_text: width >= 350.0,
             }
         } else {
             Self {
@@ -155,32 +168,31 @@ impl ControlMetrics {
                 sep_margin: 2.0,
                 sep_h: 13.0,
                 row_gap_y: 6.0,
-                seek_row_h: 16.0,
+                seek_row_h: 14.0,
                 show_side_buttons: false,
                 show_side_times: false,
-                side_time_font: 11.0,
-                center_time_font: 12.5,
+                time_font: 11.5,
                 center_time_pad_x: 5.0,
-                knob_arc_r: 8.8,
-                knob_stroke: 1.8,
+                knob_arc_r: 9.0,
+                knob_stroke: 1.9,
                 header_h: 30.0,
                 show_specs: false,
                 show_clear_text: false,
             }
         };
 
-        if height < 210.0 {
+        if height < 200.0 {
             metrics.pad_bottom = metrics.pad_bottom.min(6.0);
             metrics.row_gap_y = metrics.row_gap_y.min(5.0);
             metrics.seek_row_h = metrics.seek_row_h.min(14.0);
-            metrics.header_h = metrics.header_h.min(32.0);
+            metrics.header_h = metrics.header_h.min(30.0);
         }
         metrics
     }
 
     #[inline]
     fn icon_scale(&self) -> f32 {
-        if self.btn >= 34.0 { 0.85 } else { 0.65 }
+        if self.btn >= 28.0 { 0.98 } else { 0.82 }
     }
 
     #[inline]
@@ -234,6 +246,7 @@ pub struct VideoPlayerApp {
     applied_size_restore_gen: u64,
     initial_logical_size: Vec2,
     host_size_sync: HostSizeSync,
+    resize_start_size: Option<Vec2>,
 }
 
 impl VideoPlayerApp {
@@ -270,6 +283,7 @@ impl VideoPlayerApp {
             applied_size_restore_gen: initial_size_restore_gen,
             initial_logical_size: Vec2::new(w, h),
             host_size_sync: HostSizeSync::Idle,
+            resize_start_size: None,
         }
     }
 
@@ -658,19 +672,18 @@ impl VideoPlayerApp {
             status,
             MediaStatus::Ready { .. } | MediaStatus::Error { .. }
         ) {
-            let clear_h = if metrics.btn >= 32.0 { 32.0 } else { 26.0 };
-            let clear_w = if metrics.show_clear_text { 72.0 } else { 30.0 };
+            let clear_h = if metrics.btn >= 28.0 { 28.0 } else { 24.0 };
+            let clear_w = if metrics.show_clear_text { 66.0 } else { 26.0 };
             let clear_rect = Rect::from_min_size(
                 pos2(right_cursor - clear_w, header_center_y - clear_h * 0.5),
                 Vec2::new(clear_w, clear_h),
             );
-            let resp = ui
-                .interact(
-                    clear_rect,
-                    ui.make_persistent_id("vp_clear_btn"),
-                    Sense::click(),
-                )
-                .on_hover_text("Clear video");
+            let resp = ui.interact(
+                clear_rect,
+                ui.make_persistent_id("vp_clear_btn"),
+                Sense::click(),
+            );
+            set_hover_tooltip(&resp, "Clear video");
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
@@ -683,15 +696,15 @@ impl VideoPlayerApp {
             if metrics.show_clear_text {
                 paint_trash_icon(
                     ui,
-                    pos2(clear_rect.left() + 14.0, clear_rect.center().y),
+                    pos2(clear_rect.left() + 13.0, clear_rect.center().y),
                     metrics.icon_scale(),
                     fg,
                 );
                 ui.painter().text(
-                    pos2(clear_rect.left() + 27.0, clear_rect.center().y),
+                    pos2(clear_rect.left() + 25.0, clear_rect.center().y),
                     Align2::LEFT_CENTER,
                     "Clear",
-                    FontId::proportional(13.0),
+                    FontId::proportional(12.5),
                     fg,
                 );
             } else {
@@ -936,17 +949,16 @@ impl VideoPlayerApp {
             Vec2::splat(btn),
         );
         let picker_busy = self.file_dialog_open.load(Ordering::Acquire);
-        let open_resp = ui
-            .interact(
-                open_rect,
-                ui.make_persistent_id("vp_open_btn"),
-                if picker_busy {
-                    Sense::hover()
-                } else {
-                    Sense::click()
-                },
-            )
-            .on_hover_text("Open video file (or drag & drop onto viewport)");
+        let open_resp = ui.interact(
+            open_rect,
+            ui.make_persistent_id("vp_open_btn"),
+            if picker_busy {
+                Sense::hover()
+            } else {
+                Sense::click()
+            },
+        );
+        set_hover_tooltip(&open_resp, "Open video file (or drag & drop onto viewport)");
         if !picker_busy && open_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             ui.painter()
@@ -984,13 +996,12 @@ impl VideoPlayerApp {
         );
 
         let muted = self.shared.params.video_mute.value();
-        let mute_resp = ui
-            .interact(
-                mute_rect,
-                ui.make_persistent_id("vp_mute_btn"),
-                Sense::click(),
-            )
-            .on_hover_text(if muted { "Unmute (Muted)" } else { "Mute" });
+        let mute_resp = ui.interact(
+            mute_rect,
+            ui.make_persistent_id("vp_mute_btn"),
+            Sense::click(),
+        );
+        set_hover_tooltip(&mute_resp, if muted { "Unmute (Muted)" } else { "Mute" });
         if mute_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             ui.painter()
@@ -1026,7 +1037,7 @@ impl VideoPlayerApp {
         // --- Row 3: [Set Start] | [Pause Stop | Playhead | Free-Play Loop] | [Set End] ---
         let (final_start, final_end) = self.resolve_effective_trim(duration_sec, is_free_play);
         let row3_center_y = row3_y + pill_h * 0.5;
-        let center_font = FontId::monospace(metrics.center_time_font);
+        let center_font = FontId::monospace(metrics.time_font);
         let sample_time_w = ui
             .painter()
             .layout_no_wrap("88:88.888".to_owned(), center_font.clone(), ACCENT_ORANGE)
@@ -1057,17 +1068,16 @@ impl VideoPlayerApp {
         } else {
             "Play (Space)"
         };
-        let play_resp = ui
-            .interact(
-                play_rect,
-                ui.make_persistent_id("vp_play_btn"),
-                if interactive_free_play {
-                    Sense::click()
-                } else {
-                    Sense::hover()
-                },
-            )
-            .on_hover_text(play_tip);
+        let play_resp = ui.interact(
+            play_rect,
+            ui.make_persistent_id("vp_play_btn"),
+            if interactive_free_play {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
+        set_hover_tooltip(&play_resp, play_tip);
         if interactive_free_play && play_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             ui.painter()
@@ -1108,17 +1118,16 @@ impl VideoPlayerApp {
         } else {
             "Stop"
         };
-        let stop_resp = ui
-            .interact(
-                stop_rect,
-                ui.make_persistent_id("vp_stop_btn"),
-                if interactive_free_play {
-                    Sense::click()
-                } else {
-                    Sense::hover()
-                },
-            )
-            .on_hover_text(stop_tip);
+        let stop_resp = ui.interact(
+            stop_rect,
+            ui.make_persistent_id("vp_stop_btn"),
+            if interactive_free_play {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
+        set_hover_tooltip(&stop_resp, stop_tip);
         if interactive_free_play && stop_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             ui.painter()
@@ -1186,13 +1195,12 @@ impl VideoPlayerApp {
         } else {
             "Free-Play (off) — DAW Sync active; click to enable manual playback"
         };
-        let fp_resp = ui
-            .interact(
-                fp_rect,
-                ui.make_persistent_id("vp_freeplay_btn"),
-                Sense::click(),
-            )
-            .on_hover_text(fp_tip);
+        let fp_resp = ui.interact(
+            fp_rect,
+            ui.make_persistent_id("vp_freeplay_btn"),
+            Sense::click(),
+        );
+        set_hover_tooltip(&fp_resp, fp_tip);
         if fp_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             ui.painter()
@@ -1230,13 +1238,12 @@ impl VideoPlayerApp {
         } else {
             "Loop (off)"
         };
-        let loop_resp = ui
-            .interact(
-                loop_rect,
-                ui.make_persistent_id("vp_loop_btn"),
-                Sense::click(),
-            )
-            .on_hover_text(loop_tip);
+        let loop_resp = ui.interact(
+            loop_rect,
+            ui.make_persistent_id("vp_loop_btn"),
+            Sense::click(),
+        );
+        set_hover_tooltip(&loop_resp, loop_tip);
         if loop_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             ui.painter()
@@ -1274,18 +1281,18 @@ impl VideoPlayerApp {
             } else {
                 "--:--.---".to_string()
             };
-            let side_font = FontId::monospace(metrics.side_time_font);
+            let side_font = FontId::monospace(metrics.time_font);
             let side_sample_w = ui
                 .painter()
                 .layout_no_wrap("88:88.888".to_owned(), side_font.clone(), TRIM_START_BTN)
                 .size()
                 .x;
             let show_side_text =
-                metrics.show_side_times && side_sample_w + 34.0 <= available_side_w;
+                metrics.show_side_times && side_sample_w + 30.0 <= available_side_w;
             let side_btn_w = if show_side_text {
-                (side_sample_w + 34.0).min(available_side_w)
+                (side_sample_w + 30.0).min(available_side_w)
             } else {
-                28.0_f32.min(available_side_w)
+                26.0_f32.min(available_side_w)
             };
             let tb_icon_scale = metrics.icon_scale();
 
@@ -1305,17 +1312,16 @@ impl VideoPlayerApp {
             } else {
                 "Set current position as start time".to_string()
             };
-            let start_resp = ui
-                .interact(
-                    start_btn_rect,
-                    ui.make_persistent_id("vp_trim_start_btn"),
-                    if interactive_free_play {
-                        Sense::click()
-                    } else {
-                        Sense::hover()
-                    },
-                )
-                .on_hover_text(start_tip);
+            let start_resp = ui.interact(
+                start_btn_rect,
+                ui.make_persistent_id("vp_trim_start_btn"),
+                if interactive_free_play {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                },
+            );
+            set_hover_tooltip(&start_resp, start_tip);
             if interactive_free_play && start_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
@@ -1325,7 +1331,7 @@ impl VideoPlayerApp {
                 TEXT_MUTED
             };
             let start_icon_x = if show_side_text {
-                start_btn_rect.left() + 12.0 * tb_icon_scale.max(0.85)
+                start_btn_rect.left() + 10.5
             } else {
                 start_btn_rect.center().x
             };
@@ -1337,7 +1343,7 @@ impl VideoPlayerApp {
             );
             if show_side_text {
                 ui.painter().text(
-                    pos2(start_icon_x + 16.0 * tb_icon_scale.max(0.85), row3_center_y),
+                    pos2(start_icon_x + 15.0, row3_center_y),
                     Align2::LEFT_CENTER,
                     &start_str,
                     side_font.clone(),
@@ -1361,17 +1367,16 @@ impl VideoPlayerApp {
             } else {
                 "Set current position as end time".to_string()
             };
-            let end_resp = ui
-                .interact(
-                    end_btn_rect,
-                    ui.make_persistent_id("vp_trim_end_btn"),
-                    if interactive_free_play {
-                        Sense::click()
-                    } else {
-                        Sense::hover()
-                    },
-                )
-                .on_hover_text(end_tip);
+            let end_resp = ui.interact(
+                end_btn_rect,
+                ui.make_persistent_id("vp_trim_end_btn"),
+                if interactive_free_play {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                },
+            );
+            set_hover_tooltip(&end_resp, end_tip);
             if interactive_free_play && end_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
@@ -1381,7 +1386,7 @@ impl VideoPlayerApp {
                 TEXT_MUTED
             };
             let end_icon_x = if show_side_text {
-                end_btn_rect.right() - 12.0 * tb_icon_scale.max(0.85)
+                end_btn_rect.right() - 10.5
             } else {
                 end_btn_rect.center().x
             };
@@ -1393,7 +1398,7 @@ impl VideoPlayerApp {
             );
             if show_side_text {
                 ui.painter().text(
-                    pos2(end_icon_x - 16.0 * tb_icon_scale.max(0.85), row3_center_y),
+                    pos2(end_icon_x - 15.0, row3_center_y),
                     Align2::RIGHT_CENTER,
                     &end_str,
                     side_font,
@@ -1511,12 +1516,10 @@ impl VideoPlayerApp {
             Sense::click_and_drag(),
         );
 
-        let thumb_base = if metrics.btn >= 36.0 {
-            7.0_f32
-        } else if metrics.btn >= 30.0 {
-            6.0_f32
+        let thumb_base = if metrics.btn >= 28.0 {
+            5.5_f32
         } else {
-            5.0_f32
+            4.5_f32
         };
         let hover_active =
             duration_sec > 0.0 && (resp.hovered() || self.scrubbing || self.trim_drag.is_some());
@@ -1528,7 +1531,7 @@ impl VideoPlayerApp {
         ) {
             ui.ctx().request_repaint();
         }
-        let rail_half_h = 2.0 + 1.5 * self.seek_hover_t;
+        let rail_half_h = 2.0_f32;
         let rail_left = track_outer.left() + thumb_base;
         let rail_right = (track_outer.right() - thumb_base).max(rail_left + 1.0);
         let rail_width = rail_right - rail_left;
@@ -1669,18 +1672,24 @@ impl VideoPlayerApp {
             }
 
             if hover_handle.is_some() {
-                resp.clone()
-                    .on_hover_text("Drag Start/End marker (right-click or double-click to reset)");
+                set_hover_tooltip(
+                    &resp,
+                    "Drag Start/End marker (right-click or double-click to reset)",
+                );
             } else if !metrics.show_side_times {
-                resp.clone().on_hover_text(format!(
-                    "{}  ({} – {})",
-                    format_time_ms(display_pos),
-                    format_time_ms(trim_start),
-                    format_time_ms(trim_end)
-                ));
+                set_hover_tooltip(
+                    &resp,
+                    format!(
+                        "{}  ({} – {})",
+                        format_time_ms(display_pos),
+                        format_time_ms(trim_start),
+                        format_time_ms(trim_end)
+                    ),
+                );
             }
         } else if !is_free_play && duration_sec > 0.0 {
-            resp.clone().on_hover_text(
+            set_hover_tooltip(
+                &resp,
                 "Timeline follows DAW transport — enable Free-Play to scrub or trim",
             );
         }
@@ -1734,7 +1743,7 @@ impl VideoPlayerApp {
         }
 
         if is_free_play && duration_sec > 0.0 {
-            let marker_h = if metrics.btn >= 30.0 { 16.0 } else { 13.0 };
+            let marker_h = if metrics.btn >= 28.0 { 13.0 } else { 11.0 };
             for (mx, base_col, active_handle) in [
                 (
                     start_x,
@@ -1788,20 +1797,14 @@ impl VideoPlayerApp {
         setter: &ParamSetter<'_>,
     ) {
         let param = &self.shared.params.video_gain_db;
-        let tip = if muted {
-            format!("Volume {param} (Muted)")
-        } else {
-            format!("Volume {param}")
-        };
-        let resp = ui
-            .interact(
-                rect,
-                ui.make_persistent_id("vp_volume_knob"),
-                Sense::click_and_drag(),
-            )
-            .on_hover_text(tip);
+        let resp = ui.interact(
+            rect,
+            ui.make_persistent_id("vp_volume_knob"),
+            Sense::click_and_drag(),
+        );
 
         let mut norm = param.modulated_normalized_value().clamp(0.0, 1.0);
+        let mut scrolled = false;
         let modifiers = ui.input(|i| i.modifiers);
         if resp.double_clicked() || (resp.clicked() && modifiers.command) {
             setter.begin_set_parameter(param);
@@ -1835,8 +1838,25 @@ impl VideoPlayerApp {
                     setter.set_parameter_normalized(param, next);
                     setter.end_set_parameter(param);
                     norm = next;
+                    scrolled = true;
                 }
             }
+        }
+
+        if self.knob_dragging || scrolled {
+            let active_tip = if muted {
+                format!("{param} (Muted)")
+            } else {
+                format!("{param}")
+            };
+            set_tooltip(&resp, &active_tip, true);
+        } else {
+            let hover_tip = if muted {
+                format!("Volume {param} (Muted)")
+            } else {
+                format!("Volume {param}")
+            };
+            set_tooltip(&resp, &hover_tip, false);
         }
 
         if resp.hovered() || self.knob_dragging {
@@ -1869,12 +1889,12 @@ impl VideoPlayerApp {
             Stroke::new(arc_stroke, with_alpha(SEEK_RAIL_BG, alpha)),
         );
         if norm > 0.005 {
-            let active_arc = if muted {
+            let active_col = if muted {
                 BTN_DISABLED_FG
             } else {
-                TEXT_SECONDARY
+                volume_arc_color(norm)
             };
-            let segs = ((norm * 24.0).ceil() as usize).max(2);
+            let segs = ((norm * 28.0).ceil() as usize).max(2);
             paint_arc(
                 ui,
                 c,
@@ -1882,7 +1902,7 @@ impl VideoPlayerApp {
                 start_angle,
                 value_angle,
                 segs,
-                Stroke::new(arc_stroke, with_alpha(active_arc, alpha)),
+                Stroke::new(arc_stroke, with_alpha(active_col, alpha)),
             );
         }
     }
@@ -1895,12 +1915,23 @@ impl NiceEguiApp for VideoPlayerApp {
         nice_gui_ctx: GuiContext,
         frame: &mut Frame,
     ) -> Result<(), HandlerError> {
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = BG_CANVAS;
-        visuals.window_fill = TOOLTIP_BG;
-        visuals.window_stroke = Stroke::new(1.0, BTN_NEUTRAL);
-        visuals.window_corner_radius = CornerRadius::same(6);
-        egui_ctx.set_visuals(visuals);
+        egui_ctx.set_theme(egui::Theme::Dark);
+        egui_ctx.all_styles_mut(|style| {
+            let mut visuals = egui::Visuals::dark();
+            visuals.panel_fill = BG_CANVAS;
+            visuals.window_fill = TOOLTIP_BG;
+            visuals.window_stroke = Stroke::NONE;
+            visuals.window_corner_radius = CornerRadius::same(4);
+            visuals.menu_corner_radius = CornerRadius::same(4);
+            visuals.popup_shadow = egui::Shadow {
+                offset: [0, 2],
+                blur: 8,
+                spread: 0,
+                color: Color32::from_black_alpha(96),
+            };
+            style.visuals = visuals;
+            style.spacing.menu_margin = egui::Margin::symmetric(6, 3);
+        });
         frame.set_clear_color(egui::Rgba::from_rgb(0.125, 0.149, 0.169));
 
         self.drop_target = None;
@@ -1923,6 +1954,7 @@ impl NiceEguiApp for VideoPlayerApp {
         let (w, h) = self.shared.params.editor_size.get();
         self.initial_logical_size = Vec2::new(w, h);
         self.host_size_sync = HostSizeSync::CheckParent;
+        self.resize_start_size = None;
 
         self.egui_ctx = Some(egui_ctx);
         self.gui_context = Some(nice_gui_ctx);
@@ -1976,15 +2008,16 @@ impl NiceEguiApp for VideoPlayerApp {
         };
         let setter = gui_ctx.param_setter();
 
-        ResizableWindow::new("video_player_root")
-            .min_size(Vec2::new(MIN_EDITOR_WIDTH, MIN_EDITOR_HEIGHT))
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(panel_bg))
             .show(ui, |ui| {
-                let root_rect = ui.max_rect();
+                let root_rect = ui.clip_rect();
                 let metrics = ControlMetrics::for_size(root_rect.width(), root_rect.height());
                 let dt = self.update_overlay_alpha(ui, root_rect, &status, &metrics);
                 self.render_video_canvas(ui, root_rect, &status, &metrics);
                 self.render_top_overlay(ui, root_rect, &status, &metrics);
                 self.render_bottom_overlay(ui, root_rect, &status, &metrics, dt, &setter);
+                handle_invisible_resize_corner(ui, root_rect, &mut self.resize_start_size);
             });
     }
 
@@ -2007,7 +2040,78 @@ impl NiceEguiApp for VideoPlayerApp {
         self.scrubbing = false;
         self.trim_drag = None;
         self.host_size_sync = HostSizeSync::Idle;
+        self.resize_start_size = None;
     }
+}
+
+fn set_hover_tooltip(resp: &egui::Response, text: impl AsRef<str>) {
+    set_tooltip(resp, text.as_ref(), false);
+}
+
+fn set_tooltip(resp: &egui::Response, text: &str, force_open: bool) {
+    if force_open {
+        egui::Tooltip::for_widget(resp).show(|ui| paint_tooltip_content(ui, text));
+    } else {
+        resp.clone()
+            .on_hover_ui(|ui| paint_tooltip_content(ui, text));
+    }
+}
+
+fn paint_tooltip_content(ui: &mut Ui, text: &str) {
+    ui.set_max_width(ui.spacing().tooltip_width);
+    ui.add(Label::new(RichText::new(text).size(11.0).color(TEXT_PRIMARY)).extend());
+}
+
+fn handle_invisible_resize_corner(
+    ui: &mut Ui,
+    root_rect: Rect,
+    resize_start_size: &mut Option<Vec2>,
+) {
+    let corner_size = Vec2::splat(ui.visuals().resize_corner_size.max(12.0));
+    let corner_rect = Rect::from_min_size(root_rect.max - corner_size, corner_size);
+    let corner_id = ui.make_persistent_id("frameline_resize_corner");
+    let corner_resp = ui.interact(corner_rect, corner_id, Sense::drag());
+
+    if corner_resp.hovered() || corner_resp.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeNwSe);
+    }
+
+    if corner_resp.dragged()
+        && let Some(total_drag_delta) = corner_resp.total_drag_delta()
+    {
+        let start_size = *resize_start_size.get_or_insert_with(|| root_rect.max.to_vec2());
+        let desired_size = (start_size + total_drag_delta).clamp(
+            Vec2::new(MIN_EDITOR_WIDTH, MIN_EDITOR_HEIGHT),
+            Vec2::new(MAX_EDITOR_WIDTH, MAX_EDITOR_HEIGHT),
+        );
+        ui.send_viewport_cmd(egui::ViewportCommand::InnerSize(desired_size));
+    } else if corner_resp.drag_stopped() {
+        *resize_start_size = None;
+    }
+}
+
+fn lerp_color_rgb(c0: Color32, c1: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix =
+        |a: u8, b: u8| -> u8 { (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8 };
+    Color32::from_rgb(
+        mix(c0.r(), c1.r()),
+        mix(c0.g(), c1.g()),
+        mix(c0.b(), c1.b()),
+    )
+}
+
+fn volume_arc_color(norm: f32) -> Color32 {
+    let n = norm.clamp(0.0, 1.0);
+    for pair in VOLUME_COLOR_STOPS.windows(2) {
+        let (p0, c0) = pair[0];
+        let (p1, c1) = pair[1];
+        if n <= p1 {
+            let span = (p1 - p0).max(f32::EPSILON);
+            return lerp_color_rgb(c0, c1, (n - p0) / span);
+        }
+    }
+    KNOB_RED
 }
 
 fn step_zone_overlay(
@@ -2154,9 +2258,9 @@ fn paint_mini_progress_bar(
 }
 
 fn paint_active_btn_dot(ui: &Ui, rect: Rect, btn_size: f32, color: Color32) {
-    let scale = (btn_size / 38.0).clamp(0.65, 1.0);
-    let r = (2.0 * scale).max(1.3);
-    let y = rect.bottom() - (3.0 * scale + r);
+    let scale = (btn_size / 36.0).clamp(0.65, 1.0);
+    let r = (1.7 * scale).max(1.2);
+    let y = rect.bottom() - (2.2 * scale + r);
     ui.painter()
         .circle_filled(pos2(rect.center().x, y), r, color);
 }
@@ -2578,14 +2682,14 @@ mod tests {
     #[test]
     fn control_metrics_fit_vertical_and_responsive_tiers() {
         for &(w, h, exp_side_btns, exp_side_times, exp_scale) in &[
-            (1024.0_f32, 620.0_f32, true, true, 0.85_f32),
-            (580.0, 400.0, true, true, 0.85),
-            (540.0, 320.0, true, true, 0.85),
-            (480.0, 300.0, true, false, 0.85),
-            (340.0, 240.0, true, false, 0.85),
-            (320.0, 200.0, false, false, 0.65),
-            (240.0, 150.0, false, false, 0.65),
-            (600.0, 150.0, true, true, 0.85),
+            (1024.0_f32, 620.0_f32, true, true, 0.98_f32),
+            (580.0, 400.0, true, true, 0.98),
+            (520.0, 320.0, true, true, 0.98),
+            (480.0, 300.0, true, false, 0.98),
+            (330.0, 240.0, true, false, 0.98),
+            (300.0, 200.0, false, false, 0.98),
+            (240.0, 150.0, false, false, 0.82),
+            (600.0, 150.0, true, true, 0.98),
         ] {
             let m = ControlMetrics::for_size(w, h);
             assert_eq!(m.show_side_buttons, exp_side_btns, "{w}x{h} side buttons");
@@ -2644,5 +2748,23 @@ mod tests {
         assert!(alpha > 0.4 && alpha < 1.0);
         assert_eq!(wait_in, Some(Duration::ZERO));
         assert_eq!(anchor, Some(restore_t));
+    }
+
+    #[test]
+    fn volume_arc_color_smoothly_transitions_pro_audio_stops() {
+        let color_for_db = |db: f32| volume_arc_color((db + 60.0) / 72.0);
+
+        assert_eq!(color_for_db(-60.0), KNOB_WHITE);
+        assert_eq!(color_for_db(-36.0), KNOB_WHITE);
+        let mid_wg = color_for_db(-24.0);
+        assert!(mid_wg.r() > KNOB_GREEN.r() && mid_wg.r() < KNOB_WHITE.r());
+        assert_eq!(color_for_db(-12.0), KNOB_GREEN);
+        assert_eq!(color_for_db(0.0), KNOB_GREEN);
+        let mid_gy = color_for_db(3.0);
+        assert!(mid_gy.r() > KNOB_GREEN.r() && mid_gy.r() < KNOB_YELLOW.r());
+        assert_eq!(color_for_db(6.0), KNOB_YELLOW);
+        let mid_yr = color_for_db(9.0);
+        assert!(mid_yr.g() < KNOB_YELLOW.g() && mid_yr.g() > KNOB_RED.g());
+        assert_eq!(color_for_db(12.0), KNOB_RED);
     }
 }
