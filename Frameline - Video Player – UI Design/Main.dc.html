@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Video Player Plugin</title>
+<title>Frameline Plugin</title>
 <script src="./vendor/react.js"></script>
 <script src="./vendor/react-dom.js"></script>
 <script src="./support.js"></script>
@@ -35,13 +35,17 @@ button:focus-visible{outline:2px solid #ff9b3d;outline-offset:2px}
 .tip.edgel::after{left:0;transform:none}
 .clr{display:flex;align-items:center;gap:6px;height:34px;padding:0 10px 0 8px;border-radius:17px;border:0;background:transparent;color:#e8edf0;font-size:13px;font-weight:500;transition:color .15s ease}
 .clr:hover{color:#ff9a9a;filter:none}
+.tb{display:flex;align-items:center;gap:10px;height:44px;padding:0 8px;border-radius:22px;border:0;background:transparent;color:#e8edf0;transition:color .15s ease}
+.tb:hover{color:#ff9b3d;filter:none}
+.cap{font-size:10px;font-weight:600;letter-spacing:.08em;color:#c4ccd2}
+.tm{font-size:15px;font-weight:600;font-variant-numeric:tabular-nums}
 </style>
 </helmet>
 <div class="root" style="width:1024px;height:620px;box-sizing:border-box;display:flex;flex-direction:column;background:#20262b;color:#e8edf0;font-family:Inter,system-ui,sans-serif;position:relative;overflow:hidden">
 
 <div style="height:36px;flex:none;display:flex;align-items:center;gap:8px;padding:0 12px;background:#2a3238;font-size:13px;position:relative;z-index:6">
 <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5L6 8l3.5-3.5" fill="none" stroke="#9aa7b2" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
-<span style="font-weight:600">Video Player</span><span style="color:#9aa7b2">Master</span>
+<span style="font-weight:600">Frameline</span><span style="color:#9aa7b2">Master</span>
 <span style="flex:1"></span>
 <span class="tip below" data-tip="Minimize"><button aria-label="Minimize" style="width:28px;height:28px;border:0;border-radius:6px;background:transparent;color:#9aa7b2;font-size:16px">–</button></span>
 <span class="tip below edge" data-tip="Close"><button aria-label="Close" style="width:28px;height:28px;border:0;border-radius:6px;background:transparent;color:#9aa7b2;font-size:16px">×</button></span>
@@ -56,17 +60,25 @@ button:focus-visible{outline:2px solid #ff9b3d;outline-offset:2px}
 </div>
 </div>
 
-<div class="zone" style="position:absolute;left:0;right:0;bottom:0;height:150px;display:flex;flex-direction:column;justify-content:flex-end">
+<div class="zone" style="position:absolute;left:0;right:0;bottom:0;height:200px;display:flex;flex-direction:column;justify-content:flex-end">
 <div class="ctl" style="display:flex;flex-direction:column;gap:12px;padding:40px 16px 16px;background:linear-gradient(transparent,rgba(11,13,15,0.92))">
 
 <div style="display:flex;align-items:center;gap:14px">
-<span style="width:80px;text-align:right;font-size:14px;font-weight:600;color:#ff9b3d;font-variant-numeric:tabular-nums">02:08.780</span>
-<div style="flex:1;height:20px;position:relative;display:flex;align-items:center">
+<div style="flex:1;display:flex;flex-direction:column;gap:10px">
+<div style="display:grid;grid-template-columns:1fr auto 1fr;align-items:center">
+<span class="tip edgel" data-tip="Set current position as start time" style="justify-self:start"><button class="tb" aria-label="Set current position as start time"><svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3v14M5 10h9M11 7l3 3-3 3" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"></path></svg><span style="display:flex;flex-direction:column;align-items:flex-start;line-height:1.25"><span class="tm">00:41.200</span></span></button></span>
+<div style="display:flex;flex-direction:column;align-items:center;line-height:1.2"><span style="font-size:20px;font-weight:600;color:#ff9b3d;font-variant-numeric:tabular-nums">02:08.780</span></div>
+<span class="tip edge" data-tip="Set current position as end time" style="justify-self:end"><button class="tb" aria-label="Set current position as end time"><span style="display:flex;flex-direction:column;align-items:flex-end;line-height:1.25"><span class="tm">02:55.300</span></span><svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><path d="M15 3v14M15 10H6M9 7l-3 3 3 3" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"></path></svg></button></span>
+</div>
+<div style="height:20px;position:relative;display:flex;align-items:center">
 <div style="width:100%;height:4px;border-radius:2px;background:rgba(255,255,255,0.25)"></div>
-<div style="position:absolute;left:0;width:67.2%;height:4px;border-radius:2px;background:#ff9b3d"></div>
+<div style="position:absolute;left:21.5%;width:70%;height:4px;background:rgba(255,255,255,0.45)"></div>
+<div style="position:absolute;left:21.5%;width:45.7%;height:4px;background:#ff9b3d"></div>
+<div style="position:absolute;left:21.5%;width:3px;height:16px;margin-left:-1.5px;border-radius:2px;background:#e8edf0"></div>
+<div style="position:absolute;left:91.5%;width:3px;height:16px;margin-left:-1.5px;border-radius:2px;background:#e8edf0"></div>
 <div style="position:absolute;left:67.2%;width:14px;height:14px;margin-left:-7px;border-radius:50%;background:#ff9b3d"></div>
 </div>
-<span style="width:80px;font-size:14px;color:#c4ccd2;font-variant-numeric:tabular-nums">03:11.651</span>
+</div>
 </div>
 
 <div style="display:flex;align-items:center;gap:8px">
