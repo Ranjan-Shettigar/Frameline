@@ -2,7 +2,7 @@
 
 use nice_plug::params::persist::PersistentField;
 use nice_plug::prelude::*;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use video_player_sync::PlaybackMode;
 
 /// Minimum allowed logical editor width in pixels.
@@ -142,6 +142,112 @@ impl<'a> PersistentField<'a, (f32, f32)> for PersistedEditorSize {
     }
 }
 
+/// Validated persisted Free-Play trim range `(start_sec, Option<end_sec>)`.
+///
+/// Stored purely in atomics so the real-time audio thread can check DAW restore state without locking.
+pub struct PersistedTrimRange {
+    has_range: AtomicBool,
+    start_bits: AtomicU64,
+    has_end: AtomicBool,
+    end_bits: AtomicU64,
+    restore_gen: AtomicU64,
+}
+
+impl PersistedTrimRange {
+    /// Creates an empty persisted trim range at restore generation `0`.
+    pub fn new() -> Self {
+        Self {
+            has_range: AtomicBool::new(false),
+            start_bits: AtomicU64::new(0.0_f64.to_bits()),
+            has_end: AtomicBool::new(false),
+            end_bits: AtomicU64::new(0.0_f64.to_bits()),
+            restore_gen: AtomicU64::new(0),
+        }
+    }
+
+    fn sanitize(range: Option<(f64, Option<f64>)>) -> Option<(f64, Option<f64>)> {
+        let (raw_start, raw_end) = range?;
+        let start = if raw_start.is_finite() && raw_start >= 0.0 {
+            if raw_start == 0.0 { 0.0 } else { raw_start }
+        } else {
+            0.0
+        };
+        let end = raw_end
+            .filter(|e| e.is_finite() && *e >= 0.0)
+            .map(|e| if e == 0.0 { 0.0 } else { e })
+            .map(|e| e.max(start));
+        Some((start, end))
+    }
+
+    fn write_atomic(&self, sanitized: Option<(f64, Option<f64>)>) {
+        match sanitized {
+            Some((start, Some(end))) => {
+                self.start_bits.store(start.to_bits(), Ordering::Relaxed);
+                self.end_bits.store(end.to_bits(), Ordering::Relaxed);
+                self.has_end.store(true, Ordering::Relaxed);
+                self.has_range.store(true, Ordering::Release);
+            }
+            Some((start, None)) => {
+                self.start_bits.store(start.to_bits(), Ordering::Relaxed);
+                self.end_bits.store(0.0_f64.to_bits(), Ordering::Relaxed);
+                self.has_end.store(false, Ordering::Relaxed);
+                self.has_range.store(true, Ordering::Release);
+            }
+            None => {
+                self.start_bits.store(0.0_f64.to_bits(), Ordering::Relaxed);
+                self.end_bits.store(0.0_f64.to_bits(), Ordering::Relaxed);
+                self.has_end.store(false, Ordering::Relaxed);
+                self.has_range.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    /// Reads the stored `(start_sec, Option<end_sec>)` atomically (RT-safe).
+    pub fn get(&self) -> Option<(f64, Option<f64>)> {
+        if !self.has_range.load(Ordering::Acquire) {
+            return None;
+        }
+        let start = f64::from_bits(self.start_bits.load(Ordering::Relaxed));
+        let end = self
+            .has_end
+            .load(Ordering::Relaxed)
+            .then(|| f64::from_bits(self.end_bits.load(Ordering::Relaxed)));
+        Some((start, end))
+    }
+
+    /// Updates the trim range from local UI interaction without bumping `restore_gen`.
+    pub fn set_local(&self, range: Option<(f64, Option<f64>)>) {
+        self.write_atomic(Self::sanitize(range));
+    }
+
+    /// Returns the monotonic DAW restore generation counter (RT-safe).
+    #[inline]
+    pub fn restore_gen(&self) -> u64 {
+        self.restore_gen.load(Ordering::Acquire)
+    }
+}
+
+impl Default for PersistedTrimRange {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<'a> PersistentField<'a, Option<(f64, Option<f64>)>> for PersistedTrimRange {
+    fn set(&self, new_value: Option<(f64, Option<f64>)>) {
+        self.write_atomic(Self::sanitize(new_value));
+        self.restore_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn map<F, R>(&self, f: F) -> R
+    where
+        F: Fn(&Option<(f64, Option<f64>)>) -> R,
+    {
+        let current = self.get();
+        f(&current)
+    }
+}
+
 /// Parameter-friendly enum mirroring [`PlaybackMode`] for host automation and state persistence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Enum)]
 pub enum PlaybackModeParam {
@@ -200,6 +306,10 @@ pub struct VideoPlayerParams {
     /// Last editor logical size persisted across DAW project save/reload.
     #[persist = "editor_size"]
     pub editor_size: PersistedEditorSize,
+
+    /// Free-Play Start/End trim range persisted across DAW project save/reload.
+    #[persist = "free_play_trim"]
+    pub free_play_trim: PersistedTrimRange,
 }
 
 impl Default for VideoPlayerParams {
@@ -221,6 +331,7 @@ impl Default for VideoPlayerParams {
             free_play_loop: BoolParam::new("Free-Play Loop", false),
             video_path: PersistedVideoPath::new(),
             editor_size: PersistedEditorSize::default(),
+            free_play_trim: PersistedTrimRange::new(),
         }
     }
 }
@@ -268,5 +379,17 @@ mod tests {
         dst.editor_size.set((100.0, 9999.0));
         assert_eq!(dst.editor_size.restore_gen(), 2);
         assert_eq!(dst.editor_size.get(), (MIN_EDITOR_WIDTH, MAX_EDITOR_HEIGHT));
+
+        // Trim range persists across DAW state restore and rejects non-finite/inverted bounds.
+        src.free_play_trim.set_local(Some((1.5, Some(4.25))));
+        assert_eq!(src.free_play_trim.restore_gen(), 0);
+        let serialized_trim = src.serialize_fields();
+        let dst_trim = VideoPlayerParams::default();
+        dst_trim.deserialize_fields(&serialized_trim);
+        assert_eq!(dst_trim.free_play_trim.restore_gen(), 1);
+        assert_eq!(dst_trim.free_play_trim.get(), Some((1.5, Some(4.25))));
+
+        dst_trim.free_play_trim.set(Some((10.0, Some(3.0))));
+        assert_eq!(dst_trim.free_play_trim.get(), Some((10.0, Some(10.0))));
     }
 }

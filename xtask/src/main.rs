@@ -13,7 +13,9 @@ const BANNED_GPL_SUBSTRINGS: &[&str] = &["x264", "x265", "xvid", "gpl"];
 
 const PLUGIN_PACKAGE: &str = "video-player-vst3";
 const STANDALONE_BIN_EXE: &str = "video-player-standalone.exe";
-const BUNDLED_STANDALONE_EXE: &str = "Video Player.exe";
+const BUNDLED_STANDALONE_EXE: &str = "Frameline.exe";
+const BUNDLED_VST3_NAME: &str = "Frameline.vst3";
+const BUNDLED_CLAP_NAME: &str = "Frameline.clap";
 
 fn main() -> nice_plug_xtask::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -138,14 +140,14 @@ fn bundle_windows_lgpl_ffmpeg(args: &[String]) -> anyhow::Result<()> {
     }
 
     let vst3_arch_dir = bundled_root
-        .join("Video Player.vst3")
+        .join(BUNDLED_VST3_NAME)
         .join("Contents")
         .join("x86_64-win");
     if vst3_arch_dir.is_dir() {
         copy_lgpl_artifacts(&dll_paths, &license_src, &vst3_arch_dir)?;
     }
 
-    let has_clap_or_exe = bundled_root.join("Video Player.clap").is_file()
+    let has_clap_or_exe = bundled_root.join(BUNDLED_CLAP_NAME).is_file()
         || bundled_root.join(BUNDLED_STANDALONE_EXE).is_file();
     if has_clap_or_exe {
         copy_lgpl_artifacts(&dll_paths, &license_src, &bundled_root)?;

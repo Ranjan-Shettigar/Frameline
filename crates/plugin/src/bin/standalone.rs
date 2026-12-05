@@ -207,14 +207,14 @@ mod tests {
 
     #[test]
     fn help_args_pass_through_unmodified() {
-        let args = vec!["Video Player.exe".to_string(), "--help".to_string()];
+        let args = vec!["Frameline.exe".to_string(), "--help".to_string()];
         assert_eq!(build_standalone_args(args.clone()), args);
     }
 
     #[test]
     fn explicit_rate_and_period_are_not_duplicated() {
         let args = vec![
-            "Video Player.exe".to_string(),
+            "Frameline.exe".to_string(),
             "-r".to_string(),
             "44100".to_string(),
             "-p".to_string(),

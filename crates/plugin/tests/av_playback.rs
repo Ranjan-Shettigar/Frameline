@@ -443,3 +443,14 @@ fn free_play_pause_resume_and_loop_stay_continuous() {
     );
     drop(engine);
 }
+
+#[test]
+fn plugin_branding_matches_frameline_and_drop_in() {
+    use nice_plug::prelude::*;
+    use video_player_vst3::VideoPlayerPlugin;
+
+    assert_eq!(VideoPlayerPlugin::NAME, "Frameline");
+    assert_eq!(VideoPlayerPlugin::VENDOR, "Drop In");
+    assert_eq!(VideoPlayerPlugin::CLAP_ID, "com.drop-in.frameline");
+    assert_eq!(VideoPlayerPlugin::VST3_CLASS_ID, *b"DropInFrameline1");
+}

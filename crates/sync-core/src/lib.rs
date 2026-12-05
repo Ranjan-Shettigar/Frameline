@@ -540,4 +540,96 @@ mod tests {
             other => panic!("expected warm ContinuePlaying, got {other:?}"),
         }
     }
+
+    #[test]
+    fn free_play_trim_start_end_stop_pause_and_loop() {
+        let mut ctrl = SyncController::default();
+        let dur = Seconds::new(10.0).unwrap();
+        ctrl.notify_media_loaded(Some(dur));
+        ctrl.set_mode(PlaybackMode::FreePlay, None);
+
+        // Default bounds track 0.0 .. duration.
+        assert_eq!(ctrl.free_play_start(), Seconds::ZERO);
+        assert_eq!(ctrl.free_play_end(), Some(dur));
+
+        // Setting Start = 2.0 and End = 5.0 preserves playing epoch without spurious seek.
+        let s2 = Seconds::new(2.0).unwrap();
+        let s5 = Seconds::new(5.0).unwrap();
+        ctrl.apply_free_play_command(FreePlayCommand::SetStart(s2));
+        ctrl.apply_free_play_command(FreePlayCommand::SetEnd(s5));
+        assert_eq!(ctrl.free_play_start(), s2);
+        assert_eq!(ctrl.free_play_end(), Some(s5));
+
+        // Stop rewinds to Start (2.0 s) and pauses.
+        match ctrl.apply_free_play_command(FreePlayCommand::Stop) {
+            SyncAction::Seek {
+                target, play_after, ..
+            } => {
+                assert_eq!(target, s2);
+                assert!(!play_after);
+                assert_eq!(ctrl.free_play_position(), s2);
+            }
+            other => panic!("expected Seek to Start (2.0), got {other:?}"),
+        }
+
+        // Clamps inverted SetStart (>= End) cleanly below End.
+        ctrl.apply_free_play_command(FreePlayCommand::SetStart(Seconds::new(9.0).unwrap()));
+        assert!((ctrl.free_play_start().as_f64() - 4.99).abs() < 1e-9);
+        ctrl.apply_free_play_command(FreePlayCommand::SetStart(s2));
+
+        // Seek near End (4.99 s) with loop disabled pauses at End (5.0 s).
+        ctrl.apply_free_play_command(FreePlayCommand::Seek(Seconds::new(4.99).unwrap()));
+        let e_play = match ctrl.apply_free_play_command(FreePlayCommand::SetPlaying(true)) {
+            SyncAction::ContinuePlaying { epoch, .. } => epoch,
+            other => panic!("expected ContinuePlaying, got {other:?}"),
+        };
+        assert!(matches!(
+            ctrl.update_block(snap(false, Some(0)), 240),
+            SyncAction::ContinuePlaying { .. }
+        ));
+        let e_end = match ctrl.update_block(snap(false, Some(0)), 240) {
+            SyncAction::Paused { position, epoch } => {
+                assert_eq!(position, s5);
+                assert!(epoch > e_play);
+                assert!(!ctrl.is_free_play_playing());
+                epoch
+            }
+            other => panic!("expected Paused at trim End (5.0), got {other:?}"),
+        };
+
+        // Pressing Play at trim End rewinds to trim Start (2.0 s) and starts playing.
+        match ctrl.apply_free_play_command(FreePlayCommand::SetPlaying(true)) {
+            SyncAction::Seek {
+                target,
+                epoch,
+                play_after,
+            } => {
+                assert_eq!(target, s2);
+                assert!(epoch > e_end);
+                assert!(play_after);
+            }
+            other => panic!("expected Seek to trim Start on Play at End, got {other:?}"),
+        }
+
+        // Enabling Loop wraps seamlessly from End (5.0 s) back to Start (2.0 s).
+        ctrl.set_free_play_loop(true);
+        ctrl.apply_free_play_command(FreePlayCommand::Seek(Seconds::new(4.99).unwrap()));
+        ctrl.apply_free_play_command(FreePlayCommand::SetPlaying(true));
+        let _ = ctrl.update_block(snap(false, Some(0)), 240);
+        match ctrl.update_block(snap(false, Some(0)), 240) {
+            SyncAction::Seek {
+                target, play_after, ..
+            } => {
+                assert_eq!(target, s2);
+                assert!(play_after);
+            }
+            other => panic!("expected trim loop wrap Seek back to 2.0, got {other:?}"),
+        }
+
+        // ResetStart and ResetEnd restore full media bounds.
+        ctrl.apply_free_play_command(FreePlayCommand::ResetStart);
+        ctrl.apply_free_play_command(FreePlayCommand::ResetEnd);
+        assert_eq!(ctrl.free_play_start(), Seconds::ZERO);
+        assert_eq!(ctrl.free_play_end(), Some(dur));
+    }
 }

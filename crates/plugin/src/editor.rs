@@ -1,5 +1,5 @@
-//! `nice-plug-egui` (`wgpu`) video player viewport, auto-hide overlay controls, timeline seek bar,
-//! and rotary volume knob matching the reference UI design.
+//! `nice-plug-egui` (`wgpu`) viewport, dual-zone auto-hide overlays, Free-Play trim markers,
+//! frosted pill transport controls, and rotary volume knob for `Frameline`.
 
 use crate::SharedPluginState;
 use crate::drop_target::{DropTargetGuard, query_parent_and_child_client_sizes};
@@ -26,6 +26,7 @@ use video_player_sync::{FreePlayCommand, Seconds};
 const VIEWPORT_HINT_HYSTERESIS_PX: i32 = 8;
 const VIEWPORT_RESIZE_DEBOUNCE: Duration = Duration::from_millis(180);
 const SCRUB_SEEK_MIN_STEP_SEC: f64 = 0.025;
+const MIN_TRIM_SPAN_SEC: f64 = 0.010;
 const PLAYHEAD_REFRESH_INTERVAL: Duration = Duration::from_millis(33);
 const OVERLAY_FADE_DURATION_SEC: f32 = 0.20;
 
@@ -37,15 +38,29 @@ const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xe8, 0xed, 0xf0);
 const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xc4, 0xcc, 0xd2);
 const TEXT_MUTED: Color32 = Color32::from_rgb(0x9a, 0xa7, 0xb2);
 const BTN_NEUTRAL: Color32 = Color32::from_rgb(0x35, 0x40, 0x4a);
-const BTN_DISABLED_BG: Color32 = Color32::from_rgb(0x2a, 0x33, 0x3b);
 const BTN_DISABLED_FG: Color32 = Color32::from_rgb(0x6f, 0x7c, 0x87);
 const ACCENT_ORANGE: Color32 = Color32::from_rgb(0xff, 0x9b, 0x3d);
-const TOGGLE_ON_BG: Color32 = Color32::from_rgb(0x5a, 0x41, 0x25);
 const TOGGLE_ON_FG: Color32 = Color32::from_rgb(0xff, 0xb0, 0x66);
+const CLEAR_HOVER_FG: Color32 = Color32::from_rgb(0xff, 0x9a, 0x9a);
 const MUTE_ACTIVE: Color32 = Color32::from_rgb(0xe0, 0x5a, 0x5a);
-const TRACK_BG: Color32 = Color32::from_rgba_premultiplied(64, 64, 64, 64);
 const TOOLTIP_BG: Color32 = Color32::from_rgb(0x0b, 0x0d, 0x0f);
 const ERROR_BANNER_BG: Color32 = Color32::from_rgb(0x5a, 0x18, 0x18);
+
+// Pre-multiplied RGBA constants for frosted glass pill controls and seek bar layers.
+const GLASS_FILL: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 20); // rgba(255,255,255,0.08)
+const GLASS_BORDER: Color32 = Color32::from_rgba_premultiplied(41, 41, 41, 41); // rgba(255,255,255,0.16)
+const GLASS_HIGHLIGHT: Color32 = Color32::from_rgba_premultiplied(36, 36, 36, 36); // rgba(255,255,255,0.14)
+const GLASS_BTN_HOVER: Color32 = Color32::from_rgba_premultiplied(31, 31, 31, 31); // rgba(255,255,255,0.12)
+const GLASS_SHADOW: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 96);
+const GLASS_SEP: Color32 = Color32::from_rgba_premultiplied(46, 46, 46, 46); // rgba(255,255,255,0.18)
+const SEEK_RAIL_BG: Color32 = Color32::from_rgba_premultiplied(64, 64, 64, 64); // rgba(255,255,255,0.25)
+const SEEK_TRIM_BG: Color32 = Color32::from_rgba_premultiplied(115, 115, 115, 115); // rgba(255,255,255,0.45)
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrimDragHandle {
+    Start,
+    End,
+}
 
 #[derive(Debug, Clone, Copy)]
 enum HostSizeSync {
@@ -59,104 +74,127 @@ struct ControlMetrics {
     pad_x: f32,
     pad_bottom: f32,
     btn: f32,
-    open_w: f32,
-    open_show_text: bool,
-    gap_tight: f32,
-    gap_group: f32,
-    seek_gap_y: f32,
+    pill_pad: f32,
+    pill_btn_gap: f32,
+    sep_margin: f32,
+    sep_h: f32,
+    row_gap_y: f32,
     seek_row_h: f32,
-    show_timestamps: bool,
-    ts_w: f32,
-    ts_gap: f32,
+    time_gap_y: f32,
+    time_row_h: f32,
+    show_side_times: bool,
+    side_time_font: f32,
+    center_time_font: f32,
     knob_arc_r: f32,
-    knob_dial_r: f32,
     knob_stroke: f32,
     header_h: f32,
     show_specs: bool,
+    show_clear_text: bool,
 }
 
 impl ControlMetrics {
     fn for_width(width: f32) -> Self {
-        if width >= 340.0 {
+        if width >= 440.0 {
             Self {
-                pad_x: 10.0,
-                pad_bottom: 12.0,
-                btn: 32.0,
-                open_w: 78.0,
-                open_show_text: true,
-                gap_tight: 6.0,
-                gap_group: 10.0,
-                seek_gap_y: 8.0,
-                seek_row_h: 18.0,
-                show_timestamps: true,
-                ts_w: 68.0,
-                ts_gap: 10.0,
-                knob_arc_r: 12.0,
-                knob_dial_r: 8.0,
+                pad_x: 16.0,
+                pad_bottom: 16.0,
+                btn: 36.0,
+                pill_pad: 3.0,
+                pill_btn_gap: 2.0,
+                sep_margin: 4.0,
+                sep_h: 20.0,
+                row_gap_y: 12.0,
+                seek_row_h: 20.0,
+                time_gap_y: 8.0,
+                time_row_h: 34.0,
+                show_side_times: true,
+                side_time_font: 14.5,
+                center_time_font: 19.0,
+                knob_arc_r: 13.5,
                 knob_stroke: 2.5,
-                header_h: 38.0,
+                header_h: 44.0,
                 show_specs: true,
+                show_clear_text: true,
             }
-        } else if width >= 260.0 {
+        } else if width >= 300.0 {
             Self {
-                pad_x: 8.0,
+                pad_x: 12.0,
                 pad_bottom: 12.0,
-                btn: 28.0,
-                open_w: 28.0,
-                open_show_text: false,
-                gap_tight: 4.0,
-                gap_group: 6.0,
-                seek_gap_y: 6.0,
-                seek_row_h: 16.0,
-                show_timestamps: true,
-                ts_w: 62.0,
-                ts_gap: 8.0,
-                knob_arc_r: 10.5,
-                knob_dial_r: 7.0,
+                btn: 30.0,
+                pill_pad: 3.0,
+                pill_btn_gap: 2.0,
+                sep_margin: 3.0,
+                sep_h: 16.0,
+                row_gap_y: 8.0,
+                seek_row_h: 18.0,
+                time_gap_y: 4.0,
+                time_row_h: 26.0,
+                show_side_times: true,
+                side_time_font: 12.0,
+                center_time_font: 15.0,
+                knob_arc_r: 11.0,
                 knob_stroke: 2.2,
-                header_h: 34.0,
+                header_h: 36.0,
                 show_specs: false,
+                show_clear_text: width >= 330.0,
             }
         } else {
             Self {
-                pad_x: 6.0,
-                pad_bottom: 12.0,
+                pad_x: 8.0,
+                pad_bottom: 10.0,
                 btn: 24.0,
-                open_w: 24.0,
-                open_show_text: false,
-                gap_tight: 4.0,
-                gap_group: 6.0,
-                seek_gap_y: 5.0,
+                pill_pad: 2.0,
+                pill_btn_gap: 1.5,
+                sep_margin: 2.0,
+                sep_h: 13.0,
+                row_gap_y: 6.0,
                 seek_row_h: 16.0,
-                show_timestamps: false,
-                ts_w: 0.0,
-                ts_gap: 0.0,
+                time_gap_y: 2.0,
+                time_row_h: 22.0,
+                show_side_times: false,
+                side_time_font: 11.0,
+                center_time_font: 13.5,
                 knob_arc_r: 9.0,
-                knob_dial_r: 6.0,
                 knob_stroke: 2.0,
                 header_h: 32.0,
                 show_specs: false,
+                show_clear_text: false,
             }
         }
     }
 
     #[inline]
     fn icon_scale(&self) -> f32 {
-        self.btn / 32.0
+        (self.btn / 36.0) * 0.92
     }
 
     #[inline]
-    fn square_radius(&self) -> CornerRadius {
-        CornerRadius::same((6.0 * self.icon_scale()).round().clamp(4.0, 8.0) as u8)
+    fn pill_h(&self) -> f32 {
+        self.btn + self.pill_pad * 2.0
     }
 
     #[inline]
-    fn circle_radius(&self) -> CornerRadius {
+    fn pill_radius(&self) -> CornerRadius {
+        CornerRadius::same((self.pill_h() * 0.5).ceil() as u8)
+    }
+
+    #[inline]
+    fn btn_circle_radius(&self) -> CornerRadius {
         CornerRadius::same((self.btn * 0.5).ceil() as u8)
+    }
+
+    #[inline]
+    fn bottom_content_height(&self) -> f32 {
+        self.pad_bottom
+            + self.pill_h()
+            + self.row_gap_y
+            + self.seek_row_h
+            + self.time_gap_y
+            + self.time_row_h
     }
 }
 
-/// Embedded `egui` editor application for `Video Player`.
+/// Embedded `egui` editor application for `Frameline`.
 pub struct VideoPlayerApp {
     shared: Arc<SharedPluginState>,
     gui_context: Option<GuiContext>,
@@ -172,8 +210,13 @@ pub struct VideoPlayerApp {
     free_play_scrub_sec: f64,
     last_sent_scrub_sec: f64,
     scrubbing: bool,
+    trim_drag: Option<TrimDragHandle>,
+    trim_start_preview_sec: f64,
+    trim_end_preview_sec: Option<f64>,
+    last_sent_trim_sec: f64,
     knob_dragging: bool,
-    overlay_alpha: f32,
+    top_overlay_alpha: f32,
+    bottom_overlay_alpha: f32,
     last_overlay_tick: Option<Instant>,
     applied_size_restore_gen: u64,
     initial_logical_size: Vec2,
@@ -200,8 +243,13 @@ impl VideoPlayerApp {
             free_play_scrub_sec: 0.0,
             last_sent_scrub_sec: 0.0,
             scrubbing: false,
+            trim_drag: None,
+            trim_start_preview_sec: 0.0,
+            trim_end_preview_sec: None,
+            last_sent_trim_sec: 0.0,
             knob_dragging: false,
-            overlay_alpha: 1.0,
+            top_overlay_alpha: 1.0,
+            bottom_overlay_alpha: 1.0,
             last_overlay_tick: None,
             applied_size_restore_gen: initial_size_restore_gen,
             initial_logical_size: Vec2::new(w, h),
@@ -310,16 +358,35 @@ impl VideoPlayerApp {
         }
     }
 
-    fn update_overlay_alpha(&mut self, ui: &Ui, status: &MediaStatus) {
+    fn update_overlay_alpha(
+        &mut self,
+        ui: &Ui,
+        root_rect: Rect,
+        status: &MediaStatus,
+        metrics: &ControlMetrics,
+    ) {
         let is_playing = self.shared.playback_target.is_playing();
-        let pointer_inside = ui.input(|i| i.pointer.hover_pos().is_some());
-        let always_visible = !matches!(status, MediaStatus::Ready { .. })
+        let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+        let pointer_inside = pointer_pos.is_some_and(|p| root_rect.contains(p));
+        let bottom_zone_h = 200.0_f32
+            .min(root_rect.height() * 0.58)
+            .max(metrics.bottom_content_height() + 24.0);
+        let pointer_in_bottom = pointer_pos
+            .is_some_and(|p| root_rect.contains(p) && p.y >= root_rect.bottom() - bottom_zone_h);
+
+        let interaction_lock = !matches!(status, MediaStatus::Ready { .. })
             || !is_playing
             || self.scrubbing
+            || self.trim_drag.is_some()
             || self.knob_dragging
             || self.file_dialog_open.load(Ordering::Acquire);
 
-        let target = if always_visible || pointer_inside {
+        let top_target = if interaction_lock || pointer_inside {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        let bottom_target = if interaction_lock || pointer_in_bottom {
             1.0_f32
         } else {
             0.0_f32
@@ -331,16 +398,10 @@ impl VideoPlayerApp {
             .replace(now)
             .map_or(0.0_f32, |prev| (now - prev).as_secs_f32().clamp(0.0, 0.1));
 
-        let diff = target - self.overlay_alpha;
-        if diff.abs() <= 0.005 {
-            self.overlay_alpha = target;
-        } else {
-            let step = dt / OVERLAY_FADE_DURATION_SEC;
-            if diff > 0.0 {
-                self.overlay_alpha = (self.overlay_alpha + step).min(target);
-            } else {
-                self.overlay_alpha = (self.overlay_alpha - step).max(target);
-            }
+        let step = dt / OVERLAY_FADE_DURATION_SEC;
+        let top_anim = step_overlay_alpha(&mut self.top_overlay_alpha, top_target, step);
+        let bottom_anim = step_overlay_alpha(&mut self.bottom_overlay_alpha, bottom_target, step);
+        if top_anim || bottom_anim {
             ui.ctx().request_repaint();
         }
     }
@@ -454,7 +515,7 @@ impl VideoPlayerApp {
         let shared = Arc::clone(&self.shared);
         let flag = Arc::clone(&self.file_dialog_open);
         if let Err(err) = std::thread::Builder::new()
-            .name("video-player-file-picker".to_string())
+            .name("frameline-file-picker".to_string())
             .spawn(move || {
                 let picked = rfd::FileDialog::new()
                     .add_filter(
@@ -501,8 +562,7 @@ impl VideoPlayerApp {
             let fitted = fit_aspect_rect(root_rect, aspect);
             Image::new(SizedTexture::new(tex.id(), fitted.size())).paint_at(ui, fitted);
         } else {
-            let bottom_reserved =
-                metrics.pad_bottom + metrics.btn + metrics.seek_gap_y + metrics.seek_row_h + 6.0;
+            let bottom_reserved = metrics.bottom_content_height() + 8.0;
             let top_clear = (root_rect.top() + metrics.header_h + 4.0).min(root_rect.bottom());
             let bottom_clear = (root_rect.bottom() - bottom_reserved).max(top_clear);
             let inset_x = (metrics.pad_x * 1.4).min(root_rect.width() * 0.15);
@@ -555,13 +615,13 @@ impl VideoPlayerApp {
         status: &MediaStatus,
         metrics: &ControlMetrics,
     ) {
-        let alpha = self.overlay_alpha;
+        let alpha = self.top_overlay_alpha;
         if alpha <= 0.01 {
             return;
         }
 
         let y_off = -8.0 * (1.0 - alpha);
-        let grad_h = (metrics.header_h + 36.0).min(root_rect.height() * 0.38);
+        let grad_h = 96.0_f32.min(root_rect.height() * 0.36);
         let grad_rect = Rect::from_min_size(
             pos2(root_rect.left(), root_rect.top() + y_off),
             Vec2::new(root_rect.width(), grad_h),
@@ -578,13 +638,13 @@ impl VideoPlayerApp {
         let mut right_cursor = root_rect.right() - metrics.pad_x;
         let header_center_y = root_rect.top() + y_off + metrics.header_h * 0.5;
 
-        // 1) Optional Clear button on far right.
+        // 1) Optional Clear button (trash icon + "Clear" label) on far right.
         if matches!(
             status,
             MediaStatus::Ready { .. } | MediaStatus::Error { .. }
         ) {
-            let clear_w = 50.0_f32;
-            let clear_h = 24.0_f32;
+            let clear_h = if metrics.btn >= 32.0 { 32.0 } else { 26.0 };
+            let clear_w = if metrics.show_clear_text { 72.0 } else { 30.0 };
             let clear_rect = Rect::from_min_size(
                 pos2(right_cursor - clear_w, header_center_y - clear_h * 0.5),
                 Vec2::new(clear_w, clear_h),
@@ -599,18 +659,34 @@ impl VideoPlayerApp {
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-            let bg = with_alpha(hover_brighten(BTN_NEUTRAL, resp.hovered()), alpha);
-            let fg = with_alpha(TEXT_PRIMARY, alpha);
-            ui.painter()
-                .rect_filled(clear_rect, CornerRadius::same(5), bg);
-            ui.painter().text(
-                clear_rect.center(),
-                Align2::CENTER_CENTER,
-                "Clear",
-                FontId::proportional(12.0),
-                fg,
-            );
+            let fg_base = if resp.hovered() {
+                CLEAR_HOVER_FG
+            } else {
+                TEXT_PRIMARY
+            };
+            let fg = with_alpha(fg_base, alpha);
+            if metrics.show_clear_text {
+                paint_trash_icon(
+                    ui,
+                    pos2(clear_rect.left() + 14.0, clear_rect.center().y),
+                    1.0,
+                    fg,
+                );
+                ui.painter().text(
+                    pos2(clear_rect.left() + 27.0, clear_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    "Clear",
+                    FontId::proportional(13.0),
+                    fg,
+                );
+            } else {
+                paint_trash_icon(ui, clear_rect.center(), 0.9, fg);
+            }
             if resp.clicked() {
+                self.scrubbing = false;
+                self.trim_drag = None;
+                self.trim_start_preview_sec = 0.0;
+                self.trim_end_preview_sec = None;
                 self.shared.unload_video();
             }
             right_cursor = clear_rect.left() - 10.0;
@@ -624,7 +700,7 @@ impl VideoPlayerApp {
             let specs_color = with_alpha(TEXT_SECONDARY, alpha);
             let galley =
                 ui.painter()
-                    .layout_no_wrap(specs, FontId::proportional(11.5), specs_color);
+                    .layout_no_wrap(specs, FontId::proportional(12.0), specs_color);
             let specs_w = galley.size().x;
             if right_cursor - specs_w > content_left + 110.0 {
                 let specs_pos = pos2(
@@ -632,15 +708,15 @@ impl VideoPlayerApp {
                     header_center_y - galley.size().y * 0.5,
                 );
                 ui.painter().galley(specs_pos, galley, specs_color);
-                right_cursor -= specs_w + 10.0;
+                right_cursor -= specs_w + 12.0;
             }
         }
 
         // 3) Truncated title in remaining left space.
         let title_max_x = right_cursor.max(content_left + 32.0);
         let title_rect = Rect::from_min_max(
-            pos2(content_left, header_center_y - 11.0),
-            pos2(title_max_x, header_center_y + 11.0),
+            pos2(content_left, header_center_y - 12.0),
+            pos2(title_max_x, header_center_y + 12.0),
         );
         let (title_text, title_color) = match status {
             MediaStatus::Empty => ("No video loaded".to_string(), TEXT_MUTED),
@@ -655,10 +731,12 @@ impl VideoPlayerApp {
                 MUTE_ACTIVE,
             ),
         };
-        let title_size = if root_rect.width() < 280.0 {
-            12.5
-        } else {
+        let title_size = if root_rect.width() >= 440.0 {
+            15.0
+        } else if root_rect.width() >= 300.0 {
             13.5
+        } else {
+            12.0
         };
         let mut title_ui = ui.new_child(
             UiBuilder::new()
@@ -749,7 +827,7 @@ impl VideoPlayerApp {
         metrics: &ControlMetrics,
         setter: &ParamSetter<'_>,
     ) {
-        let alpha = self.overlay_alpha;
+        let alpha = self.bottom_overlay_alpha;
         if alpha <= 0.01 {
             return;
         }
@@ -759,10 +837,13 @@ impl VideoPlayerApp {
             _ => 0.0,
         };
         let is_free_play = self.shared.params.mode.value() == PlaybackModeParam::FreePlay;
+        let interactive_free_play = is_free_play && duration_sec > 0.0;
 
         let y_off = 8.0 * (1.0 - alpha);
-        let content_h = metrics.pad_bottom + metrics.btn + metrics.seek_gap_y + metrics.seek_row_h;
-        let grad_h = (content_h + 28.0).min(root_rect.height() * 0.58);
+        let content_h = metrics.bottom_content_height();
+        let grad_h = 200.0_f32
+            .min(root_rect.height() * 0.58)
+            .max(content_h + 24.0);
         let grad_rect = Rect::from_min_max(
             pos2(root_rect.left(), root_rect.bottom() - grad_h + y_off),
             pos2(root_rect.right(), root_rect.bottom() + y_off),
@@ -776,12 +857,12 @@ impl VideoPlayerApp {
         paint_vertical_gradient(ui, grad_rect, Color32::TRANSPARENT, bottom_col);
 
         let inner_left = root_rect.left() + metrics.pad_x;
-        let inner_right = (root_rect.right() - metrics.pad_x).max(inner_left + 120.0);
+        let inner_right = (root_rect.right() - metrics.pad_x).max(inner_left + 180.0);
 
-        let controls_y = root_rect.bottom() - metrics.pad_bottom - metrics.btn + y_off;
-        let seek_y = controls_y - metrics.seek_gap_y - metrics.seek_row_h;
+        let controls_y = root_rect.bottom() - metrics.pad_bottom - metrics.pill_h() + y_off;
+        let seek_y = controls_y - metrics.row_gap_y - metrics.seek_row_h;
+        let time_y = seek_y - metrics.time_gap_y - metrics.time_row_h;
 
-        // --- Row 1: Elapsed timestamp | Seek bar | Total duration ---
         let display_pos = if is_free_play {
             if self.scrubbing {
                 self.free_play_scrub_sec.clamp(0.0, duration_sec.max(0.0))
@@ -792,6 +873,7 @@ impl VideoPlayerApp {
             }
         } else {
             self.scrubbing = false;
+            self.trim_drag = None;
             let pos = self.shared.playback_target.playhead_seconds();
             if duration_sec > 0.0 {
                 pos.clamp(0.0, duration_sec)
@@ -800,72 +882,209 @@ impl VideoPlayerApp {
             }
         };
 
-        let elapsed_str = format_time_ms(display_pos);
-        let duration_text = if duration_sec > 0.0 {
-            format_time_ms(duration_sec)
+        let (eff_start, eff_end) = self.resolve_effective_trim(duration_sec, is_free_play);
+
+        // --- Row 1: Set Start | Centered Playhead Timestamp | Set End ---
+        let start_str = format_time_ms(eff_start);
+        let end_str = if duration_sec > 0.0 {
+            format_time_ms(eff_end)
         } else {
             "--:--.---".to_string()
         };
+        let center_str = format_time_ms(display_pos);
+        let time_center_y = time_y + metrics.time_row_h * 0.5;
+        let tb_icon_scale = if metrics.btn >= 36.0 {
+            1.0
+        } else if metrics.btn >= 30.0 {
+            0.84
+        } else {
+            0.72
+        };
 
-        if metrics.show_timestamps {
-            let ts_font_size = if metrics.btn >= 32.0 { 12.0 } else { 11.0 };
-            let ts_font = FontId::monospace(ts_font_size);
-            let elapsed_color = if duration_sec > 0.0 {
-                ACCENT_ORANGE
-            } else {
-                TEXT_MUTED
-            };
-            let seek_center_y = seek_y + metrics.seek_row_h * 0.5;
+        let start_btn_w = if metrics.show_side_times {
+            (metrics.side_time_font * 6.5 + 32.0).min((inner_right - inner_left) * 0.34)
+        } else {
+            28.0
+        };
+        let end_btn_w = start_btn_w;
+        let start_btn_rect = Rect::from_min_size(
+            pos2(inner_left, time_y),
+            Vec2::new(start_btn_w, metrics.time_row_h),
+        );
+        let end_btn_rect = Rect::from_min_size(
+            pos2(inner_right - end_btn_w, time_y),
+            Vec2::new(end_btn_w, metrics.time_row_h),
+        );
+
+        let start_tip = if interactive_free_play {
+            format!(
+                "Set current position as start time ({start_str} · right/double-click to reset)"
+            )
+        } else if !is_free_play && duration_sec > 0.0 {
+            format!("Start {start_str} (switch to Free-Play to trim)")
+        } else {
+            "Set current position as start time".to_string()
+        };
+        let start_resp = ui
+            .interact(
+                start_btn_rect,
+                ui.make_persistent_id("vp_trim_start_btn"),
+                if interactive_free_play {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                },
+            )
+            .on_hover_text(start_tip);
+        if interactive_free_play && start_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let start_fg = if interactive_free_play && start_resp.hovered() {
+            ACCENT_ORANGE
+        } else if interactive_free_play {
+            TEXT_PRIMARY
+        } else {
+            TEXT_MUTED
+        };
+        paint_trim_start_icon(
+            ui,
+            pos2(
+                start_btn_rect.left() + if metrics.show_side_times { 11.0 } else { 14.0 },
+                time_center_y,
+            ),
+            tb_icon_scale,
+            with_alpha(start_fg, alpha),
+        );
+        if metrics.show_side_times {
             ui.painter().text(
-                pos2(inner_left + metrics.ts_w, seek_center_y),
-                Align2::RIGHT_CENTER,
-                &elapsed_str,
-                ts_font.clone(),
-                with_alpha(elapsed_color, alpha),
-            );
-            ui.painter().text(
-                pos2(inner_right - metrics.ts_w, seek_center_y),
+                pos2(
+                    start_btn_rect.left() + 26.0 * tb_icon_scale.max(0.85),
+                    time_center_y,
+                ),
                 Align2::LEFT_CENTER,
-                &duration_text,
-                ts_font,
-                with_alpha(TEXT_SECONDARY, alpha),
+                &start_str,
+                FontId::monospace(metrics.side_time_font),
+                with_alpha(start_fg, alpha),
             );
         }
+        if interactive_free_play {
+            if start_resp.double_clicked() || start_resp.secondary_clicked() {
+                self.reset_trim_start(duration_sec);
+            } else if start_resp.clicked() {
+                self.commit_trim_start(display_pos, eff_end, duration_sec);
+            }
+        }
 
-        let track_left = if metrics.show_timestamps {
-            inner_left + metrics.ts_w + metrics.ts_gap
+        let center_color = if duration_sec > 0.0 {
+            ACCENT_ORANGE
         } else {
-            inner_left
+            TEXT_MUTED
         };
-        let track_right = if metrics.show_timestamps {
-            (inner_right - metrics.ts_w - metrics.ts_gap).max(track_left + 24.0)
+        ui.painter().text(
+            pos2((inner_left + inner_right) * 0.5, time_center_y),
+            Align2::CENTER_CENTER,
+            &center_str,
+            FontId::monospace(metrics.center_time_font),
+            with_alpha(center_color, alpha),
+        );
+
+        let end_tip = if interactive_free_play {
+            format!("Set current position as end time ({end_str} · right/double-click to reset)")
+        } else if !is_free_play && duration_sec > 0.0 {
+            format!("End {end_str} (switch to Free-Play to trim)")
         } else {
-            inner_right.max(track_left + 24.0)
+            "Set current position as end time".to_string()
         };
+        let end_resp = ui
+            .interact(
+                end_btn_rect,
+                ui.make_persistent_id("vp_trim_end_btn"),
+                if interactive_free_play {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                },
+            )
+            .on_hover_text(end_tip);
+        if interactive_free_play && end_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let end_fg = if interactive_free_play && end_resp.hovered() {
+            ACCENT_ORANGE
+        } else if interactive_free_play {
+            TEXT_PRIMARY
+        } else {
+            TEXT_MUTED
+        };
+        let end_icon_x = if metrics.show_side_times {
+            end_btn_rect.right() - 11.0
+        } else {
+            end_btn_rect.right() - 14.0
+        };
+        paint_trim_end_icon(
+            ui,
+            pos2(end_icon_x, time_center_y),
+            tb_icon_scale,
+            with_alpha(end_fg, alpha),
+        );
+        if metrics.show_side_times {
+            ui.painter().text(
+                pos2(
+                    end_btn_rect.right() - 26.0 * tb_icon_scale.max(0.85),
+                    time_center_y,
+                ),
+                Align2::RIGHT_CENTER,
+                &end_str,
+                FontId::monospace(metrics.side_time_font),
+                with_alpha(end_fg, alpha),
+            );
+        }
+        if interactive_free_play {
+            if end_resp.double_clicked() || end_resp.secondary_clicked() {
+                self.reset_trim_end(duration_sec);
+            } else if end_resp.clicked() {
+                self.commit_trim_end(display_pos, eff_start, duration_sec);
+            }
+        }
+
+        // --- Row 2: Seek bar + draggable Start/End trim handles ---
+        let (final_start, final_end) = self.resolve_effective_trim(duration_sec, is_free_play);
         let track_outer = Rect::from_min_max(
-            pos2(track_left, seek_y),
-            pos2(track_right, seek_y + metrics.seek_row_h),
+            pos2(inner_left, seek_y),
+            pos2(inner_right, seek_y + metrics.seek_row_h),
         );
         self.render_seek_bar(
             ui,
             track_outer,
             is_free_play,
             display_pos,
+            final_start,
+            final_end,
             duration_sec,
             alpha,
             metrics,
-            (!metrics.show_timestamps).then(|| format!("{elapsed_str} / {duration_text}")),
         );
 
-        // --- Row 2: Transport/Mode controls (left) & Mute/Volume knob (right) ---
-        let mut x = inner_left;
+        // --- Row 3: Two floating glass pill groups ---
         let btn = metrics.btn;
+        let pill_h = metrics.pill_h();
+        let pill_r = metrics.pill_radius();
+        let btn_r = metrics.btn_circle_radius();
+        let pad = metrics.pill_pad;
+        let bgap = metrics.pill_btn_gap;
+        let sep_w = 1.0 + metrics.sep_margin * 2.0;
         let icon_scale = metrics.icon_scale();
-        let sq_radius = metrics.square_radius();
-        let circle_radius = metrics.circle_radius();
 
-        // 1. Open... button (text + icon in Standard; icon-only in Compact/Mini)
-        let open_rect = Rect::from_min_size(pos2(x, controls_y), Vec2::new(metrics.open_w, btn));
+        let left_pill_w = pad * 2.0 + btn * 5.0 + bgap * 4.0 + sep_w * 2.0;
+        let left_pill_rect =
+            Rect::from_min_size(pos2(inner_left, controls_y), Vec2::new(left_pill_w, pill_h));
+        paint_glass_pill(ui, left_pill_rect, pill_r, alpha);
+
+        let mut x = left_pill_rect.left() + pad;
+        let btn_y = left_pill_rect.top() + pad;
+
+        // 1. Open video file (folder icon)
+        let open_rect = Rect::from_min_size(pos2(x, btn_y), Vec2::splat(btn));
         let picker_busy = self.file_dialog_open.load(Ordering::Acquire);
         let open_resp = ui
             .interact(
@@ -880,52 +1099,40 @@ impl VideoPlayerApp {
             .on_hover_text("Open video file (or drag & drop onto viewport)");
         if !picker_busy && open_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            ui.painter()
+                .rect_filled(open_rect, btn_r, with_alpha(GLASS_BTN_HOVER, alpha));
         }
-        let open_bg = if picker_busy {
-            BTN_DISABLED_BG
-        } else {
-            hover_brighten(BTN_NEUTRAL, open_resp.hovered())
-        };
         let open_fg = if picker_busy {
             BTN_DISABLED_FG
         } else {
             TEXT_PRIMARY
         };
-        ui.painter()
-            .rect_filled(open_rect, sq_radius, with_alpha(open_bg, alpha));
-        if metrics.open_show_text {
-            paint_folder_icon(
-                ui,
-                pos2(open_rect.left() + 15.0, open_rect.center().y),
-                icon_scale,
-                with_alpha(open_fg, alpha),
-            );
-            ui.painter().text(
-                pos2(open_rect.left() + 26.0, open_rect.center().y),
-                Align2::LEFT_CENTER,
-                "Open...",
-                FontId::proportional(12.5),
-                with_alpha(open_fg, alpha),
-            );
-        } else {
-            paint_folder_icon(
-                ui,
-                open_rect.center(),
-                icon_scale,
-                with_alpha(open_fg, alpha),
-            );
-        }
+        paint_folder_icon(
+            ui,
+            open_rect.center(),
+            icon_scale,
+            with_alpha(open_fg, alpha),
+        );
         if open_resp.clicked() && !picker_busy {
             self.spawn_file_picker();
         }
-        x += metrics.open_w + metrics.gap_group;
+        x += btn + bgap;
 
-        // 2. Play / Pause circular button
-        let can_transport = is_free_play && duration_sec > 0.0;
-        let is_playing = is_free_play && self.shared.free_play_playing();
-        let play_rect = Rect::from_min_size(pos2(x, controls_y), Vec2::splat(btn));
+        // Separator 1
+        paint_pill_separator(
+            ui,
+            x + metrics.sep_margin,
+            left_pill_rect.center().y,
+            metrics.sep_h,
+            alpha,
+        );
+        x += sep_w + bgap;
+
+        // 2. Play / Pause button
+        let is_playing = interactive_free_play && self.shared.free_play_playing();
+        let play_rect = Rect::from_min_size(pos2(x, btn_y), Vec2::splat(btn));
         let play_tip = if !is_free_play {
-            "Controlled by DAW transport — click Free-Play toggle for manual playback"
+            "Controlled by DAW transport — enable Free-Play for manual playback"
         } else if duration_sec <= 0.0 {
             "Load a video file to play"
         } else if is_playing {
@@ -937,27 +1144,27 @@ impl VideoPlayerApp {
             .interact(
                 play_rect,
                 ui.make_persistent_id("vp_play_btn"),
-                if can_transport {
+                if interactive_free_play {
                     Sense::click()
                 } else {
                     Sense::hover()
                 },
             )
             .on_hover_text(play_tip);
-        if can_transport && play_resp.hovered() {
+        if interactive_free_play && play_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            ui.painter()
+                .rect_filled(play_rect, btn_r, with_alpha(GLASS_BTN_HOVER, alpha));
         }
-        let (play_bg, play_fg) = if can_transport {
-            (
-                hover_brighten(ACCENT_ORANGE, play_resp.hovered()),
-                BG_CANVAS,
-            )
+        let play_fg = if !interactive_free_play {
+            BTN_DISABLED_FG
+        } else if is_playing {
+            ACCENT_ORANGE
         } else {
-            (BTN_DISABLED_BG, BTN_DISABLED_FG)
+            TEXT_PRIMARY
         };
-        ui.painter()
-            .rect_filled(play_rect, circle_radius, with_alpha(play_bg, alpha));
-        if is_playing && can_transport {
+        if is_playing {
+            paint_soft_glow(ui, play_rect.center(), btn * 0.34, ACCENT_ORANGE, alpha);
             paint_pause_icon(
                 ui,
                 play_rect.center(),
@@ -972,18 +1179,18 @@ impl VideoPlayerApp {
                 with_alpha(play_fg, alpha),
             );
         }
-        if can_transport && play_resp.clicked() {
+        if interactive_free_play && play_resp.clicked() {
             self.shared
                 .send_free_play_command(FreePlayCommand::SetPlaying(!is_playing));
         }
-        x += btn + metrics.gap_tight;
+        x += btn + bgap;
 
-        // 3. Stop circular button
-        let stop_rect = Rect::from_min_size(pos2(x, controls_y), Vec2::splat(btn));
-        let stop_tip = if can_transport {
-            "Stop and rewind to 00:00.000"
+        // 3. Stop button
+        let stop_rect = Rect::from_min_size(pos2(x, btn_y), Vec2::splat(btn));
+        let stop_tip = if interactive_free_play {
+            "Stop (rewind to Start)"
         } else if !is_free_play {
-            "Controlled by DAW transport — click Free-Play toggle for manual playback"
+            "Controlled by DAW transport — enable Free-Play for manual playback"
         } else {
             "Stop"
         };
@@ -991,42 +1198,49 @@ impl VideoPlayerApp {
             .interact(
                 stop_rect,
                 ui.make_persistent_id("vp_stop_btn"),
-                if can_transport {
+                if interactive_free_play {
                     Sense::click()
                 } else {
                     Sense::hover()
                 },
             )
             .on_hover_text(stop_tip);
-        if can_transport && stop_resp.hovered() {
+        if interactive_free_play && stop_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            ui.painter()
+                .rect_filled(stop_rect, btn_r, with_alpha(GLASS_BTN_HOVER, alpha));
         }
-        let (stop_bg, stop_fg) = if can_transport {
-            (
-                hover_brighten(BTN_NEUTRAL, stop_resp.hovered()),
-                TEXT_PRIMARY,
-            )
+        let stop_fg = if interactive_free_play {
+            TEXT_PRIMARY
         } else {
-            (BTN_DISABLED_BG, BTN_DISABLED_FG)
+            BTN_DISABLED_FG
         };
-        ui.painter()
-            .rect_filled(stop_rect, circle_radius, with_alpha(stop_bg, alpha));
         paint_stop_icon(
             ui,
             stop_rect.center(),
             icon_scale,
             with_alpha(stop_fg, alpha),
         );
-        if can_transport && stop_resp.clicked() {
-            self.free_play_scrub_sec = 0.0;
-            self.last_sent_scrub_sec = 0.0;
+        if interactive_free_play && stop_resp.clicked() {
             self.scrubbing = false;
+            self.free_play_scrub_sec = final_start;
+            self.last_sent_scrub_sec = final_start;
             self.shared.send_free_play_command(FreePlayCommand::Stop);
         }
-        x += btn + metrics.gap_group;
+        x += btn + bgap;
+
+        // Separator 2
+        paint_pill_separator(
+            ui,
+            x + metrics.sep_margin,
+            left_pill_rect.center().y,
+            metrics.sep_h,
+            alpha,
+        );
+        x += sep_w + bgap;
 
         // 4. Free-Play toggle button
-        let fp_rect = Rect::from_min_size(pos2(x, controls_y), Vec2::splat(btn));
+        let fp_rect = Rect::from_min_size(pos2(x, btn_y), Vec2::splat(btn));
         let fp_tip = if is_free_play {
             "Free-Play (on) — click to lock to DAW Sync"
         } else {
@@ -1041,20 +1255,17 @@ impl VideoPlayerApp {
             .on_hover_text(fp_tip);
         if fp_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            ui.painter()
+                .rect_filled(fp_rect, btn_r, with_alpha(GLASS_BTN_HOVER, alpha));
         }
-        let (fp_bg, fp_fg) = if is_free_play {
-            (
-                hover_brighten(TOGGLE_ON_BG, fp_resp.hovered()),
-                TOGGLE_ON_FG,
-            )
+        let fp_fg = if is_free_play {
+            TOGGLE_ON_FG
         } else {
-            (
-                hover_brighten(BTN_NEUTRAL, fp_resp.hovered()),
-                TEXT_SECONDARY,
-            )
+            TEXT_SECONDARY
         };
-        ui.painter()
-            .rect_filled(fp_rect, sq_radius, with_alpha(fp_bg, alpha));
+        if is_free_play {
+            paint_soft_glow(ui, fp_rect.center(), btn * 0.34, TOGGLE_ON_FG, alpha);
+        }
         paint_freeplay_icon(ui, fp_rect.center(), icon_scale, with_alpha(fp_fg, alpha));
         if fp_resp.clicked() {
             let next = if is_free_play {
@@ -1066,10 +1277,10 @@ impl VideoPlayerApp {
             setter.set_parameter(&self.shared.params.mode, next);
             setter.end_set_parameter(&self.shared.params.mode);
         }
-        x += btn + metrics.gap_tight;
+        x += btn + bgap;
 
         // 5. Loop toggle button
-        let loop_rect = Rect::from_min_size(pos2(x, controls_y), Vec2::splat(btn));
+        let loop_rect = Rect::from_min_size(pos2(x, btn_y), Vec2::splat(btn));
         let loop_enabled = self.shared.params.free_play_loop.value();
         let loop_tip = if loop_enabled {
             "Loop (on)"
@@ -1085,20 +1296,17 @@ impl VideoPlayerApp {
             .on_hover_text(loop_tip);
         if loop_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            ui.painter()
+                .rect_filled(loop_rect, btn_r, with_alpha(GLASS_BTN_HOVER, alpha));
         }
-        let (loop_bg, loop_fg) = if loop_enabled {
-            (
-                hover_brighten(TOGGLE_ON_BG, loop_resp.hovered()),
-                TOGGLE_ON_FG,
-            )
+        let loop_fg = if loop_enabled {
+            TOGGLE_ON_FG
         } else {
-            (
-                hover_brighten(BTN_NEUTRAL, loop_resp.hovered()),
-                TEXT_SECONDARY,
-            )
+            TEXT_SECONDARY
         };
-        ui.painter()
-            .rect_filled(loop_rect, sq_radius, with_alpha(loop_bg, alpha));
+        if loop_enabled {
+            paint_soft_glow(ui, loop_rect.center(), btn * 0.34, TOGGLE_ON_FG, alpha);
+        }
         paint_loop_icon(
             ui,
             loop_rect.center(),
@@ -1111,12 +1319,18 @@ impl VideoPlayerApp {
             setter.end_set_parameter(&self.shared.params.free_play_loop);
         }
 
-        // --- Right side: Mute button + Rotary Volume Knob ---
-        let knob_rect = Rect::from_min_size(pos2(inner_right - btn, controls_y), Vec2::splat(btn));
-        let mute_rect = Rect::from_min_size(
-            pos2(knob_rect.left() - metrics.gap_tight - btn, controls_y),
-            Vec2::splat(btn),
+        // --- Right floating pill group: Mute + Rotary Volume Knob ---
+        let right_pill_w = pad * 2.0 + btn * 2.0 + bgap;
+        let right_pill_rect = Rect::from_min_size(
+            pos2(inner_right - right_pill_w, controls_y),
+            Vec2::new(right_pill_w, pill_h),
         );
+        paint_glass_pill(ui, right_pill_rect, pill_r, alpha);
+
+        let mute_rect =
+            Rect::from_min_size(pos2(right_pill_rect.left() + pad, btn_y), Vec2::splat(btn));
+        let knob_rect =
+            Rect::from_min_size(pos2(mute_rect.right() + bgap, btn_y), Vec2::splat(btn));
 
         let muted = self.shared.params.video_mute.value();
         let mute_resp = ui
@@ -1129,7 +1343,7 @@ impl VideoPlayerApp {
         if mute_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             ui.painter()
-                .rect_filled(mute_rect, sq_radius, with_alpha(BTN_NEUTRAL, alpha * 0.65));
+                .rect_filled(mute_rect, btn_r, with_alpha(GLASS_BTN_HOVER, alpha));
         }
         paint_mute_icon(ui, mute_rect.center(), icon_scale, muted, alpha);
         if mute_resp.clicked() {
@@ -1141,6 +1355,86 @@ impl VideoPlayerApp {
         self.render_volume_knob(ui, knob_rect, muted, alpha, metrics, setter);
     }
 
+    fn resolve_effective_trim(&mut self, duration_sec: f64, is_free_play: bool) -> (f64, f64) {
+        if duration_sec <= 0.0 || !is_free_play {
+            self.trim_drag = None;
+            return (0.0, duration_sec.max(0.0));
+        }
+        match self.trim_drag {
+            Some(TrimDragHandle::Start) => {
+                let end = self
+                    .shared
+                    .free_play_end_sec(duration_sec)
+                    .clamp(0.0, duration_sec);
+                let max_start = (end - MIN_TRIM_SPAN_SEC).max(0.0);
+                (self.trim_start_preview_sec.clamp(0.0, max_start), end)
+            }
+            Some(TrimDragHandle::End) => {
+                let start = self.shared.free_play_start_sec().clamp(0.0, duration_sec);
+                let min_end = (start + MIN_TRIM_SPAN_SEC).min(duration_sec);
+                let end = self
+                    .trim_end_preview_sec
+                    .unwrap_or(duration_sec)
+                    .clamp(min_end, duration_sec);
+                (start, end)
+            }
+            None => {
+                let start = self.shared.free_play_start_sec().clamp(0.0, duration_sec);
+                let end = self
+                    .shared
+                    .free_play_end_sec(duration_sec)
+                    .clamp(start, duration_sec);
+                self.trim_start_preview_sec = start;
+                self.trim_end_preview_sec = (end + 1e-6 < duration_sec).then_some(end);
+                (start, end)
+            }
+        }
+    }
+
+    fn commit_trim_start(&mut self, target_sec: f64, eff_end: f64, duration_sec: f64) {
+        let max_start = (eff_end - MIN_TRIM_SPAN_SEC).max(0.0);
+        let start = target_sec.clamp(0.0, max_start);
+        self.trim_start_preview_sec = start;
+        let explicit_end = (eff_end + 1e-6 < duration_sec).then_some(eff_end);
+        self.shared.update_free_play_trim(
+            FreePlayCommand::SetStart(Seconds::clamped(start)),
+            start,
+            explicit_end,
+        );
+    }
+
+    fn commit_trim_end(&mut self, target_sec: f64, eff_start: f64, duration_sec: f64) {
+        let min_end = (eff_start + MIN_TRIM_SPAN_SEC).min(duration_sec);
+        let end = target_sec.clamp(min_end, duration_sec);
+        let explicit_end = (end + 1e-6 < duration_sec).then_some(end);
+        self.trim_end_preview_sec = explicit_end;
+        if explicit_end.is_some() {
+            self.shared.update_free_play_trim(
+                FreePlayCommand::SetEnd(Seconds::clamped(end)),
+                eff_start,
+                explicit_end,
+            );
+        } else {
+            self.shared
+                .update_free_play_trim(FreePlayCommand::ResetEnd, eff_start, None);
+        }
+    }
+
+    fn reset_trim_start(&mut self, duration_sec: f64) {
+        self.trim_start_preview_sec = 0.0;
+        let eff_end = self.shared.free_play_end_sec(duration_sec);
+        let explicit_end = (eff_end + 1e-6 < duration_sec).then_some(eff_end);
+        self.shared
+            .update_free_play_trim(FreePlayCommand::ResetStart, 0.0, explicit_end);
+    }
+
+    fn reset_trim_end(&mut self, duration_sec: f64) {
+        self.trim_end_preview_sec = None;
+        let eff_start = self.shared.free_play_start_sec().clamp(0.0, duration_sec);
+        self.shared
+            .update_free_play_trim(FreePlayCommand::ResetEnd, eff_start, None);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_seek_bar(
         &mut self,
@@ -1148,10 +1442,11 @@ impl VideoPlayerApp {
         track_outer: Rect,
         is_free_play: bool,
         display_pos: f64,
+        trim_start: f64,
+        trim_end: f64,
         duration_sec: f64,
         alpha: f32,
         metrics: &ControlMetrics,
-        compact_time_tip: Option<String>,
     ) {
         let interactive = is_free_play && duration_sec > 0.0;
         let resp = ui.interact(
@@ -1160,23 +1455,53 @@ impl VideoPlayerApp {
             Sense::click_and_drag(),
         );
 
-        let thumb_base = if metrics.btn >= 32.0 {
-            5.5_f32
+        let thumb_base = if metrics.btn >= 36.0 {
+            7.0_f32
+        } else if metrics.btn >= 30.0 {
+            6.0_f32
         } else {
-            4.5_f32
+            5.0_f32
         };
-        let rail_half_h = if metrics.btn >= 32.0 {
-            1.75_f32
-        } else {
-            1.5_f32
-        };
+        let rail_half_h = 2.0_f32;
         let rail_left = track_outer.left() + thumb_base;
         let rail_right = (track_outer.right() - thumb_base).max(rail_left + 1.0);
         let rail_width = rail_right - rail_left;
         let center_y = track_outer.center().y;
 
+        let frac_for = |sec: f64| -> f32 {
+            if duration_sec > 0.0 {
+                (sec / duration_sec).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            }
+        };
+        let start_x_cur = rail_left + rail_width * frac_for(trim_start);
+        let end_x_cur = rail_left + rail_width * frac_for(trim_end);
+        let thumb_x_cur = rail_left + rail_width * frac_for(display_pos);
+
+        let pick_trim_target = |px: f32| -> Option<TrimDragHandle> {
+            let hit_tol = 9.0_f32;
+            let d_thumb = (px - thumb_x_cur).abs();
+            let d_start = (px - start_x_cur).abs();
+            let d_end = (px - end_x_cur).abs();
+            if d_start <= hit_tol && d_start < d_thumb && d_start <= d_end {
+                Some(TrimDragHandle::Start)
+            } else if d_end <= hit_tol && d_end < d_thumb && d_end < d_start {
+                Some(TrimDragHandle::End)
+            } else {
+                None
+            }
+        };
+
         if interactive {
-            if resp.hovered() || resp.dragged() {
+            let hover_target = resp
+                .hover_pos()
+                .filter(|_| self.trim_drag.is_none() && !self.scrubbing)
+                .and_then(|p| pick_trim_target(p.x));
+
+            if self.trim_drag.is_some() || hover_target.is_some() {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+            } else if resp.hovered() || self.scrubbing {
                 ui.ctx().set_cursor_icon(if self.scrubbing {
                     CursorIcon::Grabbing
                 } else {
@@ -1184,80 +1509,187 @@ impl VideoPlayerApp {
                 });
             }
 
-            if (resp.clicked() || resp.drag_started() || resp.dragged())
+            if (resp.double_clicked() || resp.secondary_clicked())
                 && let Some(pointer) = resp.interact_pointer_pos()
             {
-                let pct = ((pointer.x - rail_left) / rail_width).clamp(0.0, 1.0);
-                let target_sec = f64::from(pct) * duration_sec;
-                self.free_play_scrub_sec = target_sec;
-                self.scrubbing = resp.dragged();
-                if resp.clicked()
-                    || (target_sec - self.last_sent_scrub_sec).abs() >= SCRUB_SEEK_MIN_STEP_SEC
+                match pick_trim_target(pointer.x) {
+                    Some(TrimDragHandle::Start) => self.reset_trim_start(duration_sec),
+                    Some(TrimDragHandle::End) => self.reset_trim_end(duration_sec),
+                    None => {}
+                }
+            } else {
+                if resp.drag_started()
+                    && let Some(pointer) = resp.interact_pointer_pos()
                 {
-                    self.last_sent_scrub_sec = target_sec;
-                    self.shared
-                        .send_free_play_command(FreePlayCommand::Seek(Seconds::clamped(
-                            target_sec,
-                        )));
+                    if let Some(handle) = pick_trim_target(pointer.x) {
+                        self.trim_drag = Some(handle);
+                        self.scrubbing = false;
+                        self.last_sent_trim_sec = match handle {
+                            TrimDragHandle::Start => trim_start,
+                            TrimDragHandle::End => trim_end,
+                        };
+                    } else {
+                        self.trim_drag = None;
+                        self.scrubbing = true;
+                    }
+                }
+
+                if (resp.clicked() || resp.dragged())
+                    && !resp.secondary_clicked()
+                    && let Some(pointer) = resp.interact_pointer_pos()
+                {
+                    let pct = ((pointer.x - rail_left) / rail_width).clamp(0.0, 1.0);
+                    let target_sec = f64::from(pct) * duration_sec;
+                    match self.trim_drag {
+                        Some(TrimDragHandle::Start) => {
+                            let clamped =
+                                target_sec.clamp(0.0, (trim_end - MIN_TRIM_SPAN_SEC).max(0.0));
+                            self.trim_start_preview_sec = clamped;
+                            if (clamped - self.last_sent_trim_sec).abs() >= SCRUB_SEEK_MIN_STEP_SEC
+                            {
+                                self.last_sent_trim_sec = clamped;
+                                self.commit_trim_start(clamped, trim_end, duration_sec);
+                            }
+                        }
+                        Some(TrimDragHandle::End) => {
+                            let min_end = (trim_start + MIN_TRIM_SPAN_SEC).min(duration_sec);
+                            let clamped = target_sec.clamp(min_end, duration_sec);
+                            self.trim_end_preview_sec =
+                                (clamped + 1e-6 < duration_sec).then_some(clamped);
+                            if (clamped - self.last_sent_trim_sec).abs() >= SCRUB_SEEK_MIN_STEP_SEC
+                            {
+                                self.last_sent_trim_sec = clamped;
+                                self.commit_trim_end(clamped, trim_start, duration_sec);
+                            }
+                        }
+                        None => {
+                            self.free_play_scrub_sec = target_sec;
+                            self.scrubbing = resp.dragged();
+                            if resp.clicked()
+                                || (target_sec - self.last_sent_scrub_sec).abs()
+                                    >= SCRUB_SEEK_MIN_STEP_SEC
+                            {
+                                self.last_sent_scrub_sec = target_sec;
+                                self.shared.send_free_play_command(FreePlayCommand::Seek(
+                                    Seconds::clamped(target_sec),
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                if resp.drag_stopped() {
+                    match self.trim_drag.take() {
+                        Some(TrimDragHandle::Start) => {
+                            let s = self.trim_start_preview_sec;
+                            self.commit_trim_start(s, trim_end, duration_sec);
+                        }
+                        Some(TrimDragHandle::End) => {
+                            let e = self.trim_end_preview_sec.unwrap_or(duration_sec);
+                            self.commit_trim_end(e, trim_start, duration_sec);
+                        }
+                        None if self.scrubbing => {
+                            self.scrubbing = false;
+                            let target_sec = self.free_play_scrub_sec.clamp(0.0, duration_sec);
+                            self.last_sent_scrub_sec = target_sec;
+                            self.shared.send_free_play_command(FreePlayCommand::Seek(
+                                Seconds::clamped(target_sec),
+                            ));
+                        }
+                        None => {}
+                    }
                 }
             }
 
-            if resp.drag_stopped() {
-                self.scrubbing = false;
-                let target_sec = self.free_play_scrub_sec.clamp(0.0, duration_sec);
-                self.last_sent_scrub_sec = target_sec;
-                self.shared
-                    .send_free_play_command(FreePlayCommand::Seek(Seconds::clamped(target_sec)));
-            }
-            if let Some(time_tip) = compact_time_tip {
-                resp.clone().on_hover_text(time_tip);
+            if hover_target.is_some() {
+                resp.clone()
+                    .on_hover_text("Drag Start/End marker (right-click or double-click to reset)");
+            } else if !metrics.show_side_times {
+                resp.clone().on_hover_text(format!(
+                    "{}  ({} – {})",
+                    format_time_ms(display_pos),
+                    format_time_ms(trim_start),
+                    format_time_ms(trim_end)
+                ));
             }
         } else if !is_free_play && duration_sec > 0.0 {
-            let tip = match compact_time_tip {
-                Some(t) => format!("{t}  ·  DAW Sync active (enable Free-Play to scrub)"),
-                None => "Timeline follows DAW transport — enable Free-Play to scrub".to_string(),
-            };
-            resp.clone().on_hover_text(tip);
-        } else if let Some(time_tip) = compact_time_tip {
-            resp.clone().on_hover_text(time_tip);
+            resp.clone().on_hover_text(
+                "Timeline follows DAW transport — enable Free-Play to scrub or trim",
+            );
         }
 
+        let (draw_start, draw_end) = self.resolve_effective_trim(duration_sec, is_free_play);
         let live_pos = if interactive && self.scrubbing {
             self.free_play_scrub_sec.clamp(0.0, duration_sec)
         } else {
             display_pos
         };
-        let frac = if duration_sec > 0.0 {
-            (live_pos / duration_sec).clamp(0.0, 1.0) as f32
-        } else {
-            0.0
-        };
-        let thumb_x = rail_left + rail_width * frac;
+        let start_x = rail_left + rail_width * frac_for(draw_start);
+        let end_x = rail_left + rail_width * frac_for(draw_end);
+        let thumb_x = rail_left + rail_width * frac_for(live_pos);
 
+        let painter = ui.painter();
         let rail_rect = Rect::from_min_max(
             pos2(rail_left, center_y - rail_half_h),
             pos2(rail_right, center_y + rail_half_h),
         );
-        let painter = ui.painter();
         painter.rect_filled(
             rail_rect,
             CornerRadius::same(2),
-            with_alpha(TRACK_BG, alpha),
+            with_alpha(SEEK_RAIL_BG, alpha),
         );
 
-        if frac > 0.0 {
-            let fill_rect = Rect::from_min_max(
-                pos2(rail_left, center_y - rail_half_h),
-                pos2(thumb_x.max(rail_left), center_y + rail_half_h),
+        if duration_sec > 0.0 && end_x > start_x {
+            let trim_rect = Rect::from_min_max(
+                pos2(start_x, center_y - rail_half_h),
+                pos2(end_x, center_y + rail_half_h),
             );
             painter.rect_filled(
-                fill_rect,
-                CornerRadius::same(2),
-                with_alpha(ACCENT_ORANGE, alpha),
+                trim_rect,
+                CornerRadius::ZERO,
+                with_alpha(SEEK_TRIM_BG, alpha),
             );
         }
 
-        let thumb_radius = if interactive && (resp.hovered() || resp.dragged()) {
+        if duration_sec > 0.0 {
+            let played_end = thumb_x.clamp(start_x, end_x);
+            if played_end > start_x {
+                let fill_rect = Rect::from_min_max(
+                    pos2(start_x, center_y - rail_half_h),
+                    pos2(played_end, center_y + rail_half_h),
+                );
+                painter.rect_filled(
+                    fill_rect,
+                    CornerRadius::ZERO,
+                    with_alpha(ACCENT_ORANGE, alpha),
+                );
+            }
+        }
+
+        if is_free_play && duration_sec > 0.0 {
+            let marker_h = if metrics.btn >= 30.0 { 16.0 } else { 13.0 };
+            for (mx, active_handle) in [
+                (start_x, self.trim_drag == Some(TrimDragHandle::Start)),
+                (end_x, self.trim_drag == Some(TrimDragHandle::End)),
+            ] {
+                let marker_color = if active_handle {
+                    ACCENT_ORANGE
+                } else {
+                    TEXT_PRIMARY
+                };
+                let marker_rect = Rect::from_center_size(
+                    pos2(mx, center_y),
+                    Vec2::new(if active_handle { 4.0 } else { 3.0 }, marker_h),
+                );
+                painter.rect_filled(
+                    marker_rect,
+                    CornerRadius::same(2),
+                    with_alpha(marker_color, alpha),
+                );
+            }
+        }
+
+        let thumb_radius = if interactive && (resp.hovered() || self.scrubbing) {
             thumb_base + 1.0
         } else {
             thumb_base
@@ -1265,7 +1697,7 @@ impl VideoPlayerApp {
         let thumb_color = if duration_sec > 0.0 {
             hover_brighten(
                 ACCENT_ORANGE,
-                interactive && (resp.hovered() || resp.dragged()),
+                interactive && (resp.hovered() || self.scrubbing),
             )
         } else {
             BTN_DISABLED_FG
@@ -1344,11 +1776,15 @@ impl VideoPlayerApp {
             } else {
                 CursorIcon::PointingHand
             });
+            ui.painter().rect_filled(
+                rect,
+                metrics.btn_circle_radius(),
+                with_alpha(GLASS_BTN_HOVER, alpha),
+            );
         }
 
         let c = rect.center();
         let arc_r = metrics.knob_arc_r;
-        let dial_r = metrics.knob_dial_r;
         let arc_stroke = metrics.knob_stroke;
         let start_angle = 0.75 * PI; // 135 deg (bottom-left)
         let sweep = 1.5 * PI; // 270 deg clockwise
@@ -1361,7 +1797,7 @@ impl VideoPlayerApp {
             start_angle,
             start_angle + sweep,
             24,
-            Stroke::new(arc_stroke, with_alpha(TRACK_BG, alpha)),
+            Stroke::new(arc_stroke, with_alpha(SEEK_RAIL_BG, alpha)),
         );
         if norm > 0.005 {
             let active_arc = if muted {
@@ -1381,16 +1817,13 @@ impl VideoPlayerApp {
             );
         }
 
-        let dial_color = hover_brighten(BTN_NEUTRAL, resp.hovered() || self.knob_dragging);
-        ui.painter()
-            .circle_filled(c, dial_r, with_alpha(dial_color, alpha));
-
         let dir = Vec2::new(value_angle.cos(), value_angle.sin());
+        let pointer_col = if muted { BTN_DISABLED_FG } else { TEXT_PRIMARY };
         ui.painter().line_segment(
-            [c + dir * (dial_r * 0.35), c + dir * (dial_r * 0.90)],
+            [c + dir * (arc_r * 0.25), c + dir * (arc_r * 0.85)],
             Stroke::new(
-                (1.6 * metrics.icon_scale()).max(1.25),
-                with_alpha(TEXT_PRIMARY, alpha),
+                (1.9 * metrics.icon_scale()).max(1.35),
+                with_alpha(pointer_col, alpha),
             ),
         );
     }
@@ -1420,7 +1853,9 @@ impl NiceEguiApp for VideoPlayerApp {
         self.pending_viewport_hint = None;
         self.knob_dragging = false;
         self.scrubbing = false;
-        self.overlay_alpha = 1.0;
+        self.trim_drag = None;
+        self.top_overlay_alpha = 1.0;
+        self.bottom_overlay_alpha = 1.0;
         self.last_overlay_tick = None;
         self.applied_size_restore_gen = self.shared.params.editor_size.restore_gen();
         let (w, h) = self.shared.params.editor_size.get();
@@ -1461,7 +1896,6 @@ impl NiceEguiApp for VideoPlayerApp {
 
         let ctx_clone = ui.ctx().clone();
         self.pull_and_upload_frame(&ctx_clone, &status);
-        self.update_overlay_alpha(ui, &status);
 
         // Keep `CentralPanel::default()` outer margin seamlessly matching the canvas.
         let panel_bg = if self.texture.is_some() {
@@ -1485,6 +1919,7 @@ impl NiceEguiApp for VideoPlayerApp {
             .show(ui, |ui| {
                 let root_rect = ui.max_rect();
                 let metrics = ControlMetrics::for_width(root_rect.width());
+                self.update_overlay_alpha(ui, root_rect, &status, &metrics);
                 self.render_video_canvas(ui, root_rect, &status, &metrics);
                 self.render_top_overlay(ui, root_rect, &status, &metrics);
                 self.render_bottom_overlay(ui, root_rect, &status, &metrics, &setter);
@@ -1508,8 +1943,166 @@ impl NiceEguiApp for VideoPlayerApp {
         self.pending_viewport_hint = None;
         self.knob_dragging = false;
         self.scrubbing = false;
+        self.trim_drag = None;
         self.host_size_sync = HostSizeSync::Idle;
     }
+}
+
+fn step_overlay_alpha(current: &mut f32, target: f32, step: f32) -> bool {
+    let diff = target - *current;
+    if diff.abs() <= 0.005 {
+        *current = target;
+        false
+    } else {
+        if diff > 0.0 {
+            *current = (*current + step).min(target);
+        } else {
+            *current = (*current - step).max(target);
+        }
+        true
+    }
+}
+
+fn paint_glass_pill(ui: &Ui, rect: Rect, radius: CornerRadius, alpha: f32) {
+    let painter = ui.painter();
+    let shadow_rect = rect.translate(Vec2::new(0.0, 2.5));
+    painter.rect_filled(shadow_rect, radius, with_alpha(GLASS_SHADOW, alpha));
+    painter.rect_filled(rect, radius, with_alpha(GLASS_FILL, alpha));
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, with_alpha(GLASS_BORDER, alpha)),
+        StrokeKind::Inside,
+    );
+    let r = f32::from(radius.nw);
+    let hi_left = rect.left() + r.min(rect.width() * 0.4);
+    let hi_right = rect.right() - r.min(rect.width() * 0.4);
+    if hi_right > hi_left {
+        painter.line_segment(
+            [
+                pos2(hi_left, rect.top() + 1.0),
+                pos2(hi_right, rect.top() + 1.0),
+            ],
+            Stroke::new(1.0, with_alpha(GLASS_HIGHLIGHT, alpha * 0.8)),
+        );
+    }
+}
+
+fn paint_pill_separator(ui: &Ui, x: f32, center_y: f32, height: f32, alpha: f32) {
+    ui.painter().line_segment(
+        [
+            pos2(x, center_y - height * 0.5),
+            pos2(x, center_y + height * 0.5),
+        ],
+        Stroke::new(1.0, with_alpha(GLASS_SEP, alpha)),
+    );
+}
+
+fn paint_soft_glow(ui: &Ui, center: egui::Pos2, radius: f32, color: Color32, alpha: f32) {
+    let painter = ui.painter();
+    painter.circle_filled(center, radius * 1.15, with_alpha(color, alpha * 0.14));
+    painter.circle_filled(center, radius * 0.72, with_alpha(color, alpha * 0.18));
+}
+
+fn paint_trash_icon(ui: &Ui, center: egui::Pos2, scale: f32, color: Color32) {
+    let s = scale;
+    let stroke = Stroke::new((1.4 * s).max(1.1), color);
+    let p = ui.painter();
+    p.line_segment(
+        [
+            pos2(center.x - 5.0 * s, center.y - 3.5 * s),
+            pos2(center.x + 5.0 * s, center.y - 3.5 * s),
+        ],
+        stroke,
+    );
+    p.add(Shape::Path(PathShape::line(
+        vec![
+            pos2(center.x - 1.5 * s, center.y - 3.5 * s),
+            pos2(center.x - 1.5 * s, center.y - 5.0 * s),
+            pos2(center.x + 1.5 * s, center.y - 5.0 * s),
+            pos2(center.x + 1.5 * s, center.y - 3.5 * s),
+        ],
+        stroke,
+    )));
+    p.add(Shape::Path(PathShape::line(
+        vec![
+            pos2(center.x - 3.5 * s, center.y - 3.5 * s),
+            pos2(center.x - 2.9 * s, center.y + 4.5 * s),
+            pos2(center.x + 2.9 * s, center.y + 4.5 * s),
+            pos2(center.x + 3.5 * s, center.y - 3.5 * s),
+        ],
+        stroke,
+    )));
+    p.line_segment(
+        [
+            pos2(center.x - 1.0 * s, center.y - 1.0 * s),
+            pos2(center.x - 1.0 * s, center.y + 2.5 * s),
+        ],
+        stroke,
+    );
+    p.line_segment(
+        [
+            pos2(center.x + 1.0 * s, center.y - 1.0 * s),
+            pos2(center.x + 1.0 * s, center.y + 2.5 * s),
+        ],
+        stroke,
+    );
+}
+
+fn paint_trim_start_icon(ui: &Ui, center: egui::Pos2, scale: f32, color: Color32) {
+    let s = scale;
+    let stroke = Stroke::new((1.7 * s).max(1.2), color);
+    let p = ui.painter();
+    p.line_segment(
+        [
+            pos2(center.x - 5.0 * s, center.y - 6.5 * s),
+            pos2(center.x - 5.0 * s, center.y + 6.5 * s),
+        ],
+        stroke,
+    );
+    p.line_segment(
+        [
+            pos2(center.x - 5.0 * s, center.y),
+            pos2(center.x + 4.0 * s, center.y),
+        ],
+        stroke,
+    );
+    p.add(Shape::Path(PathShape::line(
+        vec![
+            pos2(center.x + 1.0 * s, center.y - 3.0 * s),
+            pos2(center.x + 4.0 * s, center.y),
+            pos2(center.x + 1.0 * s, center.y + 3.0 * s),
+        ],
+        stroke,
+    )));
+}
+
+fn paint_trim_end_icon(ui: &Ui, center: egui::Pos2, scale: f32, color: Color32) {
+    let s = scale;
+    let stroke = Stroke::new((1.7 * s).max(1.2), color);
+    let p = ui.painter();
+    p.line_segment(
+        [
+            pos2(center.x + 5.0 * s, center.y - 6.5 * s),
+            pos2(center.x + 5.0 * s, center.y + 6.5 * s),
+        ],
+        stroke,
+    );
+    p.line_segment(
+        [
+            pos2(center.x + 5.0 * s, center.y),
+            pos2(center.x - 4.0 * s, center.y),
+        ],
+        stroke,
+    );
+    p.add(Shape::Path(PathShape::line(
+        vec![
+            pos2(center.x - 1.0 * s, center.y - 3.0 * s),
+            pos2(center.x - 4.0 * s, center.y),
+            pos2(center.x - 1.0 * s, center.y + 3.0 * s),
+        ],
+        stroke,
+    )));
 }
 
 fn paint_vertical_gradient(ui: &Ui, rect: Rect, top: Color32, bottom: Color32) {

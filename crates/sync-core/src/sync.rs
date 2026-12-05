@@ -5,6 +5,7 @@ use crate::units::{LoopRange, SamplePos, SampleRate, Seconds, TimelineEpoch};
 const DEFAULT_HARD_SEEK_THRESHOLD_SEC: f64 = 0.120;
 const DEFAULT_SCRUB_SEEK_THRESHOLD_SEC: f64 = 0.015;
 const BACKWARD_DISCONTINUITY_EPSILON_SEC: f64 = 1e-4;
+const MIN_FREE_PLAY_TRIM_SPAN_SEC: f64 = 0.010;
 
 /// Active playback synchronization mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -48,10 +49,25 @@ impl TransportSnapshot {
 pub enum FreePlayCommand {
     /// Start or pause Free-Play playback.
     SetPlaying(bool),
-    /// Pause Free-Play playback and rewind the playhead to `0.0` seconds.
+    /// Pause Free-Play playback and rewind the playhead to the active Start marker (`0.0` by default).
     Stop,
     /// Seek Free-Play playback to a specific media timestamp.
     Seek(Seconds),
+    /// Sets the Free-Play Start trim marker, clamped cleanly before the active End marker.
+    SetStart(Seconds),
+    /// Sets the Free-Play End trim marker, clamped cleanly after Start and within media duration.
+    SetEnd(Seconds),
+    /// Resets the Free-Play Start trim marker to `0.0` seconds.
+    ResetStart,
+    /// Resets the Free-Play End trim marker to the full media duration.
+    ResetEnd,
+    /// Replaces both Start and End trim markers atomically (used when restoring DAW state).
+    SetTrimRange {
+        /// Trim region start timestamp.
+        start: Seconds,
+        /// Optional explicit trim end timestamp (`None` uses full media duration).
+        end: Option<Seconds>,
+    },
 }
 
 /// Threshold configuration controlling when timeline discontinuities trigger a seek.
@@ -159,6 +175,8 @@ pub struct SyncController {
     free_play_playing: bool,
     free_play_loop: bool,
     free_play_pos: Seconds,
+    free_play_start: Seconds,
+    free_play_end: Option<Seconds>,
     free_play_needs_seek: bool,
 }
 
@@ -179,6 +197,8 @@ impl SyncController {
             free_play_playing: false,
             free_play_loop: false,
             free_play_pos: Seconds::ZERO,
+            free_play_start: Seconds::ZERO,
+            free_play_end: None,
             free_play_needs_seek: false,
         }
     }
@@ -225,16 +245,31 @@ impl SyncController {
         self.free_play_pos
     }
 
+    /// Returns the active clamped Free-Play trim Start marker.
+    #[inline]
+    pub fn free_play_start(&self) -> Seconds {
+        self.effective_free_play_bounds().0
+    }
+
+    /// Returns the active clamped Free-Play trim End marker (`None` when media duration is unknown
+    /// and no explicit end timestamp was set).
+    #[inline]
+    pub fn free_play_end(&self) -> Option<Seconds> {
+        self.effective_free_play_bounds().1
+    }
+
     /// Notifies the controller that new media was loaded (or unloaded with `None`).
     ///
-    /// Increments [`TimelineEpoch`] and forces a seek on the next update so frame 0
-    /// or the current timeline position is decoded cleanly.
+    /// Increments [`TimelineEpoch`], resets Free-Play Start/End trim markers to full duration,
+    /// and forces a seek on the next update so frame 0 or the current timeline position decodes cleanly.
     pub fn notify_media_loaded(&mut self, duration: Option<Seconds>) {
         self.media_duration = duration;
         self.epoch = self.epoch.next();
         self.needs_initial_seek = true;
         self.expected_daw_pos = None;
         self.last_paused_seek_pos = None;
+        self.free_play_start = Seconds::ZERO;
+        self.free_play_end = None;
         if let Some(dur) = duration {
             self.free_play_pos = self.free_play_pos.clamp_to_duration(dur);
         }
@@ -317,11 +352,10 @@ impl SyncController {
                 }
             }
             FreePlayCommand::SetPlaying(true) => {
-                let at_eof = self
-                    .media_duration
-                    .is_some_and(|dur| self.free_play_pos >= dur);
-                if at_eof {
-                    self.free_play_pos = Seconds::ZERO;
+                let (eff_start, eff_end) = self.effective_free_play_bounds();
+                let at_end = eff_end.is_some_and(|end| self.free_play_pos >= end);
+                if at_end {
+                    self.free_play_pos = eff_start;
                 }
                 self.free_play_playing = true;
                 if self.mode != PlaybackMode::FreePlay {
@@ -331,7 +365,7 @@ impl SyncController {
                         epoch: self.epoch,
                     };
                 }
-                if at_eof || self.free_play_needs_seek {
+                if at_end || self.free_play_needs_seek {
                     self.epoch = self.epoch.next();
                     self.free_play_needs_seek = false;
                     SyncAction::Seek {
@@ -349,8 +383,9 @@ impl SyncController {
                 }
             }
             FreePlayCommand::Stop => {
+                let (eff_start, _) = self.effective_free_play_bounds();
                 self.free_play_playing = false;
-                self.free_play_pos = Seconds::ZERO;
+                self.free_play_pos = eff_start;
                 if self.mode == PlaybackMode::FreePlay {
                     self.epoch = self.epoch.next();
                     self.free_play_needs_seek = false;
@@ -358,10 +393,54 @@ impl SyncController {
                     self.free_play_needs_seek = true;
                 }
                 SyncAction::Seek {
-                    target: Seconds::ZERO,
+                    target: eff_start,
                     epoch: self.epoch,
                     play_after: false,
                 }
+            }
+            FreePlayCommand::SetStart(pos) => {
+                let (_, eff_end) = self.effective_free_play_bounds();
+                self.free_play_start = match eff_end {
+                    Some(end) => clamp_start_against_end(pos, end),
+                    None => pos,
+                };
+                self.current_free_play_noop_action()
+            }
+            FreePlayCommand::SetEnd(pos) => {
+                let max_end = self.media_duration.map_or(f64::INFINITY, Seconds::as_f64);
+                let min_end =
+                    (self.free_play_start.as_f64() + MIN_FREE_PLAY_TRIM_SPAN_SEC).min(max_end);
+                let clamped = self.clamp_to_media_duration(pos);
+                let end_sec = clamped.as_f64().clamp(min_end, max_end);
+                self.free_play_end = Some(Seconds::clamped(end_sec));
+                self.current_free_play_noop_action()
+            }
+            FreePlayCommand::ResetStart => {
+                self.free_play_start = Seconds::ZERO;
+                self.current_free_play_noop_action()
+            }
+            FreePlayCommand::ResetEnd => {
+                self.free_play_end = None;
+                self.current_free_play_noop_action()
+            }
+            FreePlayCommand::SetTrimRange { start, end } => {
+                let clamped_end = end.map(|e| self.clamp_to_media_duration(e));
+                let eff_end = clamped_end.or(self.media_duration);
+                self.free_play_end = clamped_end;
+                self.free_play_start = match eff_end {
+                    Some(bound) => clamp_start_against_end(start, bound),
+                    None => start,
+                };
+                if !self.free_play_playing {
+                    let (eff_start, _) = self.effective_free_play_bounds();
+                    if self.free_play_pos < eff_start
+                        || eff_end.is_some_and(|bound| self.free_play_pos > bound)
+                    {
+                        self.free_play_pos = eff_start;
+                        self.free_play_needs_seek = true;
+                    }
+                }
+                self.current_free_play_noop_action()
             }
         }
     }
@@ -514,25 +593,26 @@ impl SyncController {
 
         let block_dt = sample_rate.frames_to_seconds(block_frames);
         let cur = self.free_play_pos;
-        if let Some(dur) = self.media_duration {
+        let (eff_start, eff_end) = self.effective_free_play_bounds();
+        if let Some(end_bound) = eff_end {
             let next = cur.saturating_add(block_dt);
-            if cur >= dur || next >= dur {
-                if self.free_play_loop && dur > Seconds::ZERO {
-                    self.free_play_pos = Seconds::ZERO;
+            if cur >= end_bound || next >= end_bound {
+                if self.free_play_loop && end_bound > eff_start {
+                    self.free_play_pos = eff_start;
                     self.free_play_needs_seek = false;
                     self.epoch = self.epoch.next();
                     return SyncAction::Seek {
-                        target: Seconds::ZERO,
+                        target: eff_start,
                         epoch: self.epoch,
                         play_after: true,
                     };
                 }
                 self.free_play_playing = false;
-                self.free_play_pos = dur;
+                self.free_play_pos = end_bound;
                 self.free_play_needs_seek = false;
                 self.epoch = self.epoch.next();
                 return SyncAction::Paused {
-                    position: dur,
+                    position: end_bound,
                     epoch: self.epoch,
                 };
             }
@@ -568,11 +648,48 @@ impl SyncController {
         SyncAction::HoldPreRoll { epoch: self.epoch }
     }
 
+    fn effective_free_play_bounds(&self) -> (Seconds, Option<Seconds>) {
+        let eff_end = match (self.free_play_end, self.media_duration) {
+            (Some(e), Some(dur)) => Some(e.clamp_to_duration(dur)),
+            (Some(e), None) => Some(e),
+            (None, dur) => dur,
+        };
+        let eff_start = match eff_end {
+            Some(end) => clamp_start_against_end(self.free_play_start, end),
+            None => self.free_play_start,
+        };
+        (eff_start, eff_end)
+    }
+
+    fn current_free_play_noop_action(&self) -> SyncAction {
+        if self.mode == PlaybackMode::FreePlay && self.free_play_playing {
+            SyncAction::ContinuePlaying {
+                target: self.free_play_pos,
+                drift_sec: 0.0,
+                epoch: self.epoch,
+            }
+        } else {
+            SyncAction::Paused {
+                position: self.free_play_pos,
+                epoch: self.epoch,
+            }
+        }
+    }
+
     fn clamp_to_media_duration(&self, pos: Seconds) -> Seconds {
         match self.media_duration {
             Some(dur) => pos.clamp_to_duration(dur),
             None => pos,
         }
+    }
+}
+
+fn clamp_start_against_end(start: Seconds, end: Seconds) -> Seconds {
+    if end.as_f64() > MIN_FREE_PLAY_TRIM_SPAN_SEC {
+        let max_start = Seconds::clamped(end.as_f64() - MIN_FREE_PLAY_TRIM_SPAN_SEC);
+        if start > max_start { max_start } else { start }
+    } else {
+        Seconds::ZERO
     }
 }
 

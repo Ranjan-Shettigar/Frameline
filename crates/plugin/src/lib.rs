@@ -1,4 +1,4 @@
-//! `Video Player` VST3 / CLAP / Standalone audio-video synchronization instrument plugin.
+//! `Frameline` VST3 / CLAP / Standalone audio-video synchronization instrument plugin.
 
 pub mod audio;
 pub mod drop_target;
@@ -45,6 +45,8 @@ pub struct SharedPluginState {
 
     free_play_playing_display: AtomicBool,
     free_play_pos_bits: AtomicU64,
+    free_play_start_bits: AtomicU64,
+    free_play_end_bits: AtomicU64,
     free_play_cmd_tx: Mutex<rtrb::Producer<FreePlayCommand>>,
 
     media_engine: Mutex<Option<MediaEngine>>,
@@ -63,6 +65,8 @@ impl SharedPluginState {
             repaint_notifier: RepaintNotifier::new(),
             free_play_playing_display: AtomicBool::new(false),
             free_play_pos_bits: AtomicU64::new(0.0_f64.to_bits()),
+            free_play_start_bits: AtomicU64::new(0.0_f64.to_bits()),
+            free_play_end_bits: AtomicU64::new(f64::NAN.to_bits()),
             free_play_cmd_tx: Mutex::new(cmd_tx),
             media_engine: Mutex::new(None),
             pending_audio_rx: Mutex::new(None),
@@ -97,6 +101,11 @@ impl SharedPluginState {
         self.params
             .video_path
             .set_local(Some(path.to_string_lossy().into_owned()));
+        self.params.free_play_trim.set_local(None);
+        self.free_play_start_bits
+            .store(0.0_f64.to_bits(), Ordering::Relaxed);
+        self.free_play_end_bits
+            .store(f64::NAN.to_bits(), Ordering::Relaxed);
         self.ensure_media_engine_started();
         if let Some(engine) = self.media_engine.lock().as_ref() {
             let _ = engine.send_command(MediaCommand::LoadFile(path));
@@ -107,6 +116,11 @@ impl SharedPluginState {
     /// Clears persisted video path and unloads the active media file.
     pub fn unload_video(&self) {
         self.params.video_path.set_local(None);
+        self.params.free_play_trim.set_local(None);
+        self.free_play_start_bits
+            .store(0.0_f64.to_bits(), Ordering::Relaxed);
+        self.free_play_end_bits
+            .store(f64::NAN.to_bits(), Ordering::Relaxed);
         if let Some(engine) = self.media_engine.lock().as_ref() {
             let _ = engine.send_command(MediaCommand::Unload);
         }
@@ -185,9 +199,50 @@ impl SharedPluginState {
             0.0
         }
     }
+
+    /// Returns the active Free-Play trim Start marker in seconds (display atomic).
+    pub fn free_play_start_sec(&self) -> f64 {
+        let sec = f64::from_bits(self.free_play_start_bits.load(Ordering::Relaxed));
+        if sec.is_finite() && sec >= 0.0 {
+            sec
+        } else {
+            0.0
+        }
+    }
+
+    /// Returns the active Free-Play trim End marker clamped to `duration_sec` (display atomic).
+    pub fn free_play_end_sec(&self, duration_sec: f64) -> f64 {
+        let raw = f64::from_bits(self.free_play_end_bits.load(Ordering::Relaxed));
+        let max_dur = if duration_sec.is_finite() && duration_sec >= 0.0 {
+            duration_sec
+        } else {
+            0.0
+        };
+        if raw.is_finite() && raw >= 0.0 {
+            raw.min(max_dur)
+        } else {
+            max_dur
+        }
+    }
+
+    /// Updates the persisted local trim range and dispatches `cmd` to the audio thread.
+    pub fn update_free_play_trim(
+        &self,
+        cmd: FreePlayCommand,
+        start_sec: f64,
+        explicit_end_sec: Option<f64>,
+    ) {
+        let persisted = if start_sec <= 0.0 && explicit_end_sec.is_none() {
+            None
+        } else {
+            Some((start_sec.max(0.0), explicit_end_sec))
+        };
+        self.params.free_play_trim.set_local(persisted);
+        self.send_free_play_command(cmd);
+    }
 }
 
-/// Main `Video Player` VST3/CLAP instrument plugin struct.
+/// Main `Frameline` VST3/CLAP instrument plugin struct.
 pub struct VideoPlayerPlugin {
     shared: Arc<SharedPluginState>,
     sync: SyncController,
@@ -197,6 +252,7 @@ pub struct VideoPlayerPlugin {
     sample_rate: SampleRate,
     last_media_loaded_gen: u64,
     last_dispatched_path_gen: u64,
+    last_trim_restore_gen: u64,
 }
 
 impl Default for VideoPlayerPlugin {
@@ -214,13 +270,14 @@ impl Default for VideoPlayerPlugin {
             sample_rate: SampleRate::new(48_000).expect("48000 is non-zero"),
             last_media_loaded_gen: 0,
             last_dispatched_path_gen: 0,
+            last_trim_restore_gen: 0,
         }
     }
 }
 
 impl Plugin for VideoPlayerPlugin {
-    const NAME: &'static str = "Video Player";
-    const VENDOR: &'static str = "Video Player";
+    const NAME: &'static str = "Frameline";
+    const VENDOR: &'static str = "Drop In";
     const URL: &'static str = "";
     const EMAIL: &'static str = "";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
@@ -252,7 +309,7 @@ impl Plugin for VideoPlayerPlugin {
         let (width, height) = self.shared.params.editor_size.get();
         let egui_state = EguiEditorState::from_size(LogicalSize { width, height }, 1.0);
         let settings = EguiNiceSettings {
-            title: "Video Player".to_string(),
+            title: "Frameline".to_string(),
             graphics: build_graphics_config(),
             resize_hint: ResizeHint {
                 can_resize: true,
@@ -337,9 +394,24 @@ impl Plugin for VideoPlayerPlugin {
         }
 
         let (loaded_gen, duration) = self.shared.playback_target.media_loaded_state();
-        if loaded_gen != self.last_media_loaded_gen {
+        let media_changed = loaded_gen != self.last_media_loaded_gen;
+        if media_changed {
             self.last_media_loaded_gen = loaded_gen;
             self.sync.notify_media_loaded(duration);
+        }
+
+        let trim_gen = self.shared.params.free_play_trim.restore_gen();
+        if trim_gen > 0 && (trim_gen != self.last_trim_restore_gen || media_changed) {
+            self.last_trim_restore_gen = trim_gen;
+            if let Some((start_sec, end_sec)) = self.shared.params.free_play_trim.get() {
+                let action = self
+                    .sync
+                    .apply_free_play_command(FreePlayCommand::SetTrimRange {
+                        start: Seconds::clamped(start_sec),
+                        end: end_sec.map(Seconds::clamped),
+                    });
+                self.shared.playback_target.publish_action(action);
+            }
         }
 
         let cmd_count = self.free_play_cmd_rx.slots();
@@ -371,6 +443,17 @@ impl Plugin for VideoPlayerPlugin {
             .store(self.sync.is_free_play_playing(), Ordering::Relaxed);
         self.shared.free_play_pos_bits.store(
             self.sync.free_play_position().as_f64().to_bits(),
+            Ordering::Relaxed,
+        );
+        self.shared.free_play_start_bits.store(
+            self.sync.free_play_start().as_f64().to_bits(),
+            Ordering::Relaxed,
+        );
+        self.shared.free_play_end_bits.store(
+            self.sync
+                .free_play_end()
+                .map_or(f64::NAN, Seconds::as_f64)
+                .to_bits(),
             Ordering::Relaxed,
         );
 
@@ -416,7 +499,7 @@ impl Plugin for VideoPlayerPlugin {
 }
 
 impl ClapPlugin for VideoPlayerPlugin {
-    const CLAP_ID: &'static str = "com.video-player.vst3";
+    const CLAP_ID: &'static str = "com.drop-in.frameline";
     const CLAP_DESCRIPTION: Option<&'static str> = Some("DAW-synced video player instrument");
     const CLAP_MANUAL_URL: Option<&'static str> = None;
     const CLAP_SUPPORT_URL: Option<&'static str> = None;
@@ -428,7 +511,7 @@ impl ClapPlugin for VideoPlayerPlugin {
 }
 
 impl Vst3Plugin for VideoPlayerPlugin {
-    const VST3_CLASS_ID: [u8; 16] = *b"VidPlayInstVst31";
+    const VST3_CLASS_ID: [u8; 16] = *b"DropInFrameline1";
     const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] =
         &[Vst3SubCategory::Instrument, Vst3SubCategory::Tools];
 }
@@ -499,7 +582,7 @@ fn build_graphics_config() -> nice_plug_egui::GraphicsConfig {
             egui_wgpu::wgpu::Limits::default()
         };
         egui_wgpu::wgpu::DeviceDescriptor {
-            label: Some("video-player wgpu device"),
+            label: Some("frameline wgpu device"),
             required_limits: egui_wgpu::wgpu::Limits {
                 max_texture_dimension_2d: 4096,
                 ..base_limits
