@@ -12,13 +12,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use video_player_sync::{SampleRate, Seconds, SyncAction, TimelineEpoch};
 
 const AUDIO_RING_CAPACITY_FRAMES: usize = 32_768;
 const TARGET_AUDIO_BUFFER_FRAMES: usize = 12_000; // ~250 ms at 48 kHz; PTS-matched so zero lag
-const MAX_QUEUED_VIDEO_FRAMES: usize = 4;
-const VIDEO_PRESENT_AHEAD_SEC: f64 = 0.015;
+const MAX_QUEUED_VIDEO_FRAMES: usize = 8;
+const VIDEO_PRESENT_AHEAD_SEC: f64 = 0.012;
+const PLAYHEAD_MAX_EXTRAPOLATION_SEC: f64 = 0.080;
+const VIDEO_RECOVERY_LAG_SEC: f64 = 0.750;
+const VIDEO_RECOVERY_COOLDOWN: Duration = Duration::from_millis(500);
 const COMMAND_CHANNEL_CAPACITY: usize = 32;
 
 /// Interleaved stereo sample pair tagged with its [`TimelineEpoch`].
@@ -56,10 +59,13 @@ pub struct PlaybackTargetSnapshot {
 /// Lock-free atomic bridge from the RT audio thread / UI to the media worker thread.
 #[derive(Debug)]
 pub struct AtomicPlaybackTarget {
+    clock_origin: Instant,
     epoch: AtomicU64,
     seek_generation: AtomicU64,
     seek_target_bits: AtomicU64,
+    playhead_seq: AtomicU64,
     playhead_bits: AtomicU64,
+    playhead_anchor_us: AtomicU64,
     media_duration_bits: AtomicU64,
     media_loaded_gen: AtomicU64,
     playing: AtomicBool,
@@ -71,16 +77,32 @@ impl AtomicPlaybackTarget {
     /// Creates an initialized target paused at `0.0` s on [`TimelineEpoch::INITIAL`].
     pub fn new() -> Self {
         Self {
+            clock_origin: Instant::now(),
             epoch: AtomicU64::new(TimelineEpoch::INITIAL.as_u64()),
             seek_generation: AtomicU64::new(0),
             seek_target_bits: AtomicU64::new(0.0_f64.to_bits()),
+            playhead_seq: AtomicU64::new(0),
             playhead_bits: AtomicU64::new(0.0_f64.to_bits()),
+            playhead_anchor_us: AtomicU64::new(0),
             media_duration_bits: AtomicU64::new(f64::NAN.to_bits()),
             media_loaded_gen: AtomicU64::new(0),
             playing: AtomicBool::new(false),
             preroll: AtomicBool::new(false),
             play_after_seek: AtomicBool::new(false),
         }
+    }
+
+    #[inline]
+    fn write_playhead_atomic(&self, sec: f64) {
+        let now_us = Instant::now()
+            .saturating_duration_since(self.clock_origin)
+            .as_micros() as u64;
+        // Wait-free single-writer seqlock (zero allocs, zero locks).
+        self.playhead_seq.fetch_add(1, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        self.playhead_bits.store(sec.to_bits(), Ordering::Relaxed);
+        self.playhead_anchor_us.store(now_us, Ordering::Relaxed);
+        self.playhead_seq.fetch_add(1, Ordering::Release);
     }
 
     /// Publishes a [`SyncAction`] from the RT audio thread without blocking or allocating.
@@ -92,11 +114,10 @@ impl AtomicPlaybackTarget {
                 self.preroll.store(true, Ordering::Release);
             }
             SyncAction::Paused { position, epoch } => {
-                self.epoch.store(epoch.as_u64(), Ordering::Release);
-                self.playhead_bits
-                    .store(position.as_f64().to_bits(), Ordering::Release);
                 self.playing.store(false, Ordering::Release);
                 self.preroll.store(false, Ordering::Release);
+                self.epoch.store(epoch.as_u64(), Ordering::Release);
+                self.write_playhead_atomic(position.as_f64());
             }
             SyncAction::Seek {
                 target,
@@ -106,8 +127,7 @@ impl AtomicPlaybackTarget {
                 self.seek_target_bits
                     .store(target.as_f64().to_bits(), Ordering::Relaxed);
                 self.play_after_seek.store(play_after, Ordering::Relaxed);
-                self.playhead_bits
-                    .store(target.as_f64().to_bits(), Ordering::Relaxed);
+                self.write_playhead_atomic(target.as_f64());
                 self.epoch.store(epoch.as_u64(), Ordering::Release);
                 self.preroll.store(false, Ordering::Release);
                 self.playing.store(play_after, Ordering::Release);
@@ -115,8 +135,7 @@ impl AtomicPlaybackTarget {
             }
             SyncAction::ContinuePlaying { target, epoch, .. } => {
                 self.epoch.store(epoch.as_u64(), Ordering::Release);
-                self.playhead_bits
-                    .store(target.as_f64().to_bits(), Ordering::Release);
+                self.write_playhead_atomic(target.as_f64());
                 self.preroll.store(false, Ordering::Release);
                 self.playing.store(true, Ordering::Release);
             }
@@ -152,10 +171,47 @@ impl AtomicPlaybackTarget {
             .unwrap_or(TimelineEpoch::INITIAL)
     }
 
+    /// Returns the monotonic seek generation counter (RT-safe).
+    #[inline]
+    pub fn seek_generation(&self) -> u64 {
+        self.seek_generation.load(Ordering::Acquire)
+    }
+
     /// Returns the current playhead in seconds for UI display.
     #[inline]
     pub fn playhead_seconds(&self) -> f64 {
         sanitize_nonneg_sec(f64::from_bits(self.playhead_bits.load(Ordering::Relaxed)))
+    }
+
+    /// Returns a smoothly interpolated playhead timestamp in seconds for 60-120 Hz video & UI pacing.
+    #[inline]
+    pub fn live_playhead_seconds(&self) -> f64 {
+        let playing = self.playing.load(Ordering::Acquire);
+        let preroll = self.preroll.load(Ordering::Acquire);
+        for _ in 0..4 {
+            let s1 = self.playhead_seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let base =
+                sanitize_nonneg_sec(f64::from_bits(self.playhead_bits.load(Ordering::Relaxed)));
+            let anchor_us = self.playhead_anchor_us.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = self.playhead_seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                if !playing || preroll {
+                    return base;
+                }
+                let now_us = Instant::now()
+                    .saturating_duration_since(self.clock_origin)
+                    .as_micros() as u64;
+                let elapsed = (now_us.saturating_sub(anchor_us) as f64 * 1e-6)
+                    .clamp(0.0, PLAYHEAD_MAX_EXTRAPOLATION_SEC);
+                return base + elapsed;
+            }
+        }
+        self.playhead_seconds()
     }
 
     /// Returns `true` if the playback target is currently rolling.
@@ -237,6 +293,7 @@ pub type RepaintCallback = Arc<dyn Fn() + Send + Sync>;
 pub struct MediaEngine {
     cmd_tx: Sender<MediaCommand>,
     status: Arc<RwLock<MediaStatus>>,
+    status_gen: Arc<AtomicU64>,
     playback_target: Arc<AtomicPlaybackTarget>,
     stop_flag: Arc<AtomicBool>,
     worker_thread: Option<JoinHandle<()>>,
@@ -257,6 +314,7 @@ impl MediaEngine {
         let (frame_pub, frame_rx) = create_frame_channel();
         let (cmd_tx, cmd_rx) = bounded(COMMAND_CHANNEL_CAPACITY);
         let status = Arc::new(RwLock::new(MediaStatus::Empty));
+        let status_gen = Arc::new(AtomicU64::new(0));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         let worker_ctx = WorkerContext {
@@ -264,6 +322,7 @@ impl MediaEngine {
             audio_tx,
             frame_pub,
             status: Arc::clone(&status),
+            status_gen: Arc::clone(&status_gen),
             playback_target: Arc::clone(&playback_target),
             stop_flag: Arc::clone(&stop_flag),
             repaint_cb,
@@ -279,6 +338,7 @@ impl MediaEngine {
         let engine = Self {
             cmd_tx,
             status,
+            status_gen,
             playback_target,
             stop_flag,
             worker_thread: Some(handle),
@@ -309,6 +369,12 @@ impl MediaEngine {
         self.status.read().clone()
     }
 
+    /// Returns the monotonic status generation counter so UI can avoid cloning `MediaStatus` every frame.
+    #[inline]
+    pub fn status_gen(&self) -> u64 {
+        self.status_gen.load(Ordering::Acquire)
+    }
+
     /// Returns a reference to the shared [`AtomicPlaybackTarget`].
     pub fn playback_target(&self) -> &Arc<AtomicPlaybackTarget> {
         &self.playback_target
@@ -334,6 +400,7 @@ struct WorkerState {
     batch_audio: Vec<DecodedAudioChunk>,
     last_seek_gen: u64,
     last_preroll: bool,
+    last_recovery_seek_at: Option<Instant>,
 }
 
 impl WorkerState {
@@ -347,6 +414,7 @@ impl WorkerState {
             batch_audio: Vec::new(),
             last_seek_gen: initial_seek_gen,
             last_preroll: false,
+            last_recovery_seek_at: None,
         }
     }
 
@@ -376,6 +444,7 @@ struct WorkerContext {
     audio_tx: rtrb::Producer<AudioFrame>,
     frame_pub: FramePublisher,
     status: Arc<RwLock<MediaStatus>>,
+    status_gen: Arc<AtomicU64>,
     playback_target: Arc<AtomicPlaybackTarget>,
     stop_flag: Arc<AtomicBool>,
     repaint_cb: Option<RepaintCallback>,
@@ -384,6 +453,10 @@ struct WorkerContext {
 }
 
 impl WorkerContext {
+    fn set_status(&self, next: MediaStatus) {
+        *self.status.write() = next;
+        self.status_gen.fetch_add(1, Ordering::AcqRel);
+    }
     fn run(mut self) {
         let mut state = WorkerState::new(self.playback_target.snapshot().seek_generation);
 
@@ -437,46 +510,52 @@ impl WorkerContext {
                 if let Some(dec) = &mut state.decoder {
                     let target = Seconds::clamped(snap.seek_target_sec);
                     let rolling = snap.play_after_seek || snap.playing;
+                    let my_seek_gen = snap.seek_generation;
                     let live_target = Arc::clone(&self.playback_target);
-                    let live = move || live_target.playhead_seconds();
-                    let landed = if rolling {
-                        // Chase the live playhead so seek time never turns into A/V lag.
-                        dec.seek_and_land_live(
-                            target,
-                            snap.epoch,
-                            true,
-                            &live,
-                            &mut self.frame_pub,
-                            &mut state.batch_audio,
-                            &mut state.video_recycle,
-                        )
-                    } else {
-                        // Pre-buffer audio while paused so Play starts instantly.
-                        dec.seek_and_land(
-                            target,
-                            snap.epoch,
-                            !snap.preroll,
-                            &mut self.frame_pub,
-                            &mut state.batch_audio,
-                            &mut state.video_recycle,
-                        )
+                    let live = move || live_target.live_playhead_seconds();
+                    let abort_target = Arc::clone(&self.playback_target);
+                    let abort_stop = Arc::clone(&self.stop_flag);
+                    let should_abort = move || {
+                        abort_target.seek_generation() != my_seek_gen
+                            || abort_stop.load(Ordering::Relaxed)
                     };
+                    // Skip audio decode/resample during paused scrubs; idle pre-buffer fills audio once settled.
+                    let collect_audio = rolling && !snap.preroll;
+                    let landed = dec.seek_and_land_interruptible(
+                        target,
+                        snap.epoch,
+                        collect_audio,
+                        rolling.then_some(&live as &dyn Fn() -> f64),
+                        &should_abort,
+                        &mut self.frame_pub,
+                        &mut state.video_queue,
+                        &mut state.batch_audio,
+                        &mut state.video_recycle,
+                    );
                     match landed {
-                        Ok(_) => {
-                            enqueue_audio(
-                                &mut state.audio_staging,
-                                &mut state.batch_audio,
-                                snap.epoch,
-                            );
+                        Ok(Some(_)) => {
+                            if collect_audio {
+                                enqueue_audio(
+                                    &mut state.audio_staging,
+                                    &mut state.batch_audio,
+                                    snap.epoch,
+                                );
+                            }
+                            self.notify_repaint();
+                        }
+                        Ok(None) => {
+                            if !dec.is_eof() {
+                                state.last_seek_gen = my_seek_gen.wrapping_sub(1);
+                            }
                         }
                         Err(err) => {
                             tracing::warn!(error = %err, "media seek failed");
                         }
                     }
-                    self.notify_repaint();
                 }
             }
 
+            let live_playhead = self.playback_target.live_playhead_seconds();
             let sample_rate_hz = self.host_sample_rate.as_f64();
             let late_drop_samples = (sample_rate_hz * 0.025).round() as i64;
             let late_cutoff_samples =
@@ -498,7 +577,48 @@ impl WorkerContext {
                 }
             }
 
-            self.present_due_video(&snap, &mut state);
+            self.present_due_video(&snap, live_playhead, &mut state);
+
+            // Recover automatically if software decode fell far behind rolling playhead.
+            if snap.playing
+                && !snap.preroll
+                && state.video_queue.is_empty()
+                && let Some(dec) = &mut state.decoder
+                && !dec.is_eof()
+                && dec
+                    .metadata()
+                    .duration
+                    .is_none_or(|d| live_playhead < d.as_f64() - 0.100)
+                && let Some(last_v_pts) = dec.last_decoded_video_pts()
+                && live_playhead - last_v_pts > VIDEO_RECOVERY_LAG_SEC
+                && state
+                    .last_recovery_seek_at
+                    .is_none_or(|t| t.elapsed() >= VIDEO_RECOVERY_COOLDOWN)
+            {
+                state.last_recovery_seek_at = Some(Instant::now());
+                let my_seek_gen = snap.seek_generation;
+                let abort_target = Arc::clone(&self.playback_target);
+                let abort_stop = Arc::clone(&self.stop_flag);
+                let should_abort = move || {
+                    abort_target.seek_generation() != my_seek_gen
+                        || abort_stop.load(Ordering::Relaxed)
+                };
+                if let Ok(Some(_)) = dec.seek_and_land_interruptible(
+                    Seconds::clamped(live_playhead),
+                    snap.epoch,
+                    true,
+                    None,
+                    &should_abort,
+                    &mut self.frame_pub,
+                    &mut state.video_queue,
+                    &mut state.batch_audio,
+                    &mut state.video_recycle,
+                ) {
+                    state.audio_staging.clear();
+                    enqueue_audio(&mut state.audio_staging, &mut state.batch_audio, snap.epoch);
+                    self.notify_repaint();
+                }
+            }
 
             let ring_filled = self.audio_ring_filled();
             let staged_audio = state.audio_staging.len();
@@ -534,7 +654,7 @@ impl WorkerContext {
                     state.batch_audio.clear();
                     // While rolling, skip RGBA scaling of frames that are already late.
                     let min_scale_pts = if snap.playing {
-                        Some((snap.playhead_sec - 0.040).max(0.0))
+                        Some((live_playhead - 0.040).max(0.0))
                     } else {
                         None
                     };
@@ -561,10 +681,10 @@ impl WorkerContext {
                             state.release_memory();
                             self.frame_pub
                                 .clear_and_release(self.playback_target.active_epoch());
-                            *self.status.write() = MediaStatus::Error {
+                            self.set_status(MediaStatus::Error {
                                 path,
                                 message: err.to_string(),
-                            };
+                            });
                             self.notify_repaint();
                         }
                     }
@@ -572,9 +692,21 @@ impl WorkerContext {
                 continue;
             }
 
-            let wait_dur = if state.decoder.as_ref().is_some_and(|d| !d.is_eof()) {
+            let has_more_work = state
+                .decoder
+                .as_ref()
+                .is_some_and(|d| !d.is_eof() || !state.video_queue.is_empty());
+            let wait_dur = if has_more_work {
                 if snap.playing {
-                    Duration::from_millis(2)
+                    state
+                        .video_queue
+                        .front()
+                        .map(|f| {
+                            let until = (f.pts_sec - VIDEO_PRESENT_AHEAD_SEC - live_playhead)
+                                .clamp(0.001, 0.004);
+                            Duration::from_secs_f64(until)
+                        })
+                        .unwrap_or_else(|| Duration::from_millis(2))
                 } else {
                     Duration::from_millis(4)
                 }
@@ -615,19 +747,19 @@ impl WorkerContext {
                 self.playback_target.publish_media_loaded(None);
                 self.frame_pub
                     .clear_and_release(self.playback_target.active_epoch());
-                *self.status.write() = MediaStatus::Empty;
+                self.set_status(MediaStatus::Empty);
                 self.notify_repaint();
             }
             MediaCommand::LoadFile(path) => {
                 state.clear_queues();
-                *self.status.write() = MediaStatus::Loading { path: path.clone() };
+                self.set_status(MediaStatus::Loading { path: path.clone() });
                 self.notify_repaint();
 
                 match MediaDecoder::open(&path, self.host_sample_rate, self.viewport_hint) {
                     Ok(mut dec) => {
                         let meta = dec.metadata().clone();
                         self.playback_target.publish_media_loaded(meta.duration);
-                        *self.status.write() = MediaStatus::Ready { metadata: meta };
+                        self.set_status(MediaStatus::Ready { metadata: meta });
                         let snap = self.playback_target.snapshot();
                         state.last_seek_gen = snap.seek_generation;
                         let target = if snap.preroll {
@@ -652,10 +784,10 @@ impl WorkerContext {
                         state.release_memory();
                         self.frame_pub
                             .clear_and_release(self.playback_target.active_epoch());
-                        *self.status.write() = MediaStatus::Error {
+                        self.set_status(MediaStatus::Error {
                             path: Some(path),
                             message: err.to_string(),
-                        };
+                        });
                         self.notify_repaint();
                     }
                 }
@@ -671,14 +803,19 @@ impl WorkerContext {
         }
     }
 
-    fn present_due_video(&mut self, snap: &PlaybackTargetSnapshot, state: &mut WorkerState) {
+    fn present_due_video(
+        &mut self,
+        snap: &PlaybackTargetSnapshot,
+        live_playhead: f64,
+        state: &mut WorkerState,
+    ) {
         if !snap.playing {
             // Paused: hold pre-decoded upcoming frames until playback resumes.
             return;
         }
         let mut presented = false;
         while let Some(front) = state.video_queue.front() {
-            if front.pts_sec > snap.playhead_sec + VIDEO_PRESENT_AHEAD_SEC {
+            if front.pts_sec > live_playhead + VIDEO_PRESENT_AHEAD_SEC {
                 break;
             }
             let Some(frame) = state.video_queue.pop_front() else {
@@ -687,18 +824,21 @@ impl WorkerContext {
             let next_also_due = state
                 .video_queue
                 .front()
-                .is_some_and(|next| next.pts_sec <= snap.playhead_sec + VIDEO_PRESENT_AHEAD_SEC);
+                .is_some_and(|next| next.pts_sec <= live_playhead + VIDEO_PRESENT_AHEAD_SEC);
             if !next_also_due {
-                self.frame_pub.write_frame(
+                let mut frame = frame;
+                self.frame_pub.swap_frame(
                     frame.width,
                     frame.height,
                     frame.pts_sec,
                     snap.epoch,
-                    |dst| dst.copy_from_slice(&frame.rgba),
+                    &mut frame.rgba,
                 );
                 presented = true;
+                recycle_buffer(&mut state.video_recycle, frame.rgba);
+            } else {
+                recycle_buffer(&mut state.video_recycle, frame.rgba);
             }
-            recycle_buffer(&mut state.video_recycle, frame.rgba);
         }
         if presented {
             self.notify_repaint();

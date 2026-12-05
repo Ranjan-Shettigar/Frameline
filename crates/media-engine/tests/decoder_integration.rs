@@ -588,3 +588,88 @@ fn chunk_interleaved_mp4_streams_audio_continuously_without_stalls() {
     );
     drop(engine);
 }
+
+#[test]
+fn interruptible_seek_aborts_on_stale_generation_and_preserves_post_target_frames() {
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicBool;
+
+    let dir = TempDirGuard::new("interrupt_seek");
+    let mp4 = dir.path().join("bars_440hz.mp4");
+    synthesize_color_bars_sine_mp4(&mp4);
+
+    let rate_48k = SampleRate::new(48_000).unwrap();
+    let mut decoder = MediaDecoder::open(&mp4, rate_48k, (160, 120)).expect("open mp4");
+    let (mut frame_pub, mut frame_rx) = create_frame_channel();
+    let mut video_queue = VecDeque::new();
+    let mut audio_out = Vec::new();
+    let mut recycle = Vec::new();
+
+    // Pre-cancelled seek aborts immediately without publishing any frame.
+    let abort_now = AtomicBool::new(true);
+    let aborted = decoder
+        .seek_and_land_interruptible(
+            Seconds::new(1.0).unwrap(),
+            TimelineEpoch::INITIAL,
+            true,
+            None,
+            &|| abort_now.load(Ordering::Relaxed),
+            &mut frame_pub,
+            &mut video_queue,
+            &mut audio_out,
+            &mut recycle,
+        )
+        .expect("aborted seek");
+    assert_eq!(aborted, None);
+    assert!(frame_rx.poll_latest().is_none());
+    assert!(video_queue.is_empty());
+
+    // Normal interruptible seek lands on ~1.0s and records last_decoded_video_pts.
+    abort_now.store(false, Ordering::Relaxed);
+    let landed = decoder
+        .seek_and_land_interruptible(
+            Seconds::new(1.0).unwrap(),
+            TimelineEpoch::INITIAL.next(),
+            false,
+            None,
+            &|| abort_now.load(Ordering::Relaxed),
+            &mut frame_pub,
+            &mut video_queue,
+            &mut audio_out,
+            &mut recycle,
+        )
+        .expect("completed seek")
+        .expect("landed frame");
+    assert!((0.85..=1.15).contains(&landed));
+    assert!(frame_rx.poll_latest().is_some());
+    assert!(decoder.last_decoded_video_pts().is_some());
+}
+
+#[test]
+fn live_playhead_interpolates_while_playing_and_freezes_when_paused() {
+    let target = AtomicPlaybackTarget::new();
+    let epoch = TimelineEpoch::INITIAL.next();
+
+    target.publish_action(SyncAction::ContinuePlaying {
+        target: Seconds::new(2.0).unwrap(),
+        drift_sec: 0.0,
+        epoch,
+    });
+    std::thread::sleep(Duration::from_millis(25));
+    let rolling = target.live_playhead_seconds();
+    assert!(
+        rolling > 2.01 && rolling <= 2.085,
+        "expected interpolated playhead slightly ahead of 2.0, got {rolling}"
+    );
+
+    target.publish_action(SyncAction::Paused {
+        position: Seconds::new(2.025).unwrap(),
+        epoch,
+    });
+    std::thread::sleep(Duration::from_millis(25));
+    let paused = target.live_playhead_seconds();
+    assert!(
+        (paused - 2.025).abs() < 1e-12,
+        "expected paused playhead frozen at 2.025, got {paused}"
+    );
+}

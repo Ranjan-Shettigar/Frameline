@@ -27,11 +27,14 @@ use video_player_sync::{FreePlayCommand, Seconds};
 const VIEWPORT_HINT_HYSTERESIS_PX: i32 = 8;
 const VIEWPORT_RESIZE_DEBOUNCE: Duration = Duration::from_millis(180);
 const SCRUB_SEEK_MIN_STEP_SEC: f64 = 0.025;
+const SCRUB_SEND_MIN_INTERVAL: Duration = Duration::from_millis(33);
 const MIN_TRIM_SPAN_SEC: f64 = 0.010;
-const PLAYHEAD_REFRESH_INTERVAL: Duration = Duration::from_millis(33);
+const PLAYHEAD_REFRESH_INTERVAL: Duration = Duration::from_millis(8);
+const PLAYHEAD_MINI_REFRESH_INTERVAL: Duration = Duration::from_millis(16);
 const OVERLAY_HOLD_DELAY: Duration = Duration::from_millis(1200);
-const OVERLAY_FADE_DURATION_SEC: f32 = 0.25;
-const SEEK_HOVER_ANIM_DURATION_SEC: f32 = 0.15;
+const OVERLAY_FADE_SPEED_IN: f32 = 16.0;
+const OVERLAY_FADE_SPEED_OUT: f32 = 11.0;
+const SEEK_HOVER_SPEED: f32 = 20.0;
 
 const BG_CANVAS: Color32 = Color32::from_rgb(0x20, 0x26, 0x2b);
 const BG_VIDEO: Color32 = Color32::from_rgb(0x0b, 0x0d, 0x0f);
@@ -84,11 +87,127 @@ enum TrimDragHandle {
     End,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum HostSizeSync {
     Idle,
     CheckParent,
-    RestoreExact(Vec2),
+    RequestTarget(Vec2),
+    VerifyParentFit { remaining_checks: u8 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HostSizeStep {
+    next_state: HostSizeSync,
+    inner_size_cmd: Option<Vec2>,
+    retry_after_16ms: bool,
+}
+
+fn step_host_size_sync(
+    state: HostSizeSync,
+    sizes: Option<((i32, i32), (i32, i32))>,
+    target: Vec2,
+    pixels_per_point: f32,
+) -> HostSizeStep {
+    let ppp = pixels_per_point.max(0.5);
+    match state {
+        HostSizeSync::Idle => HostSizeStep {
+            next_state: HostSizeSync::Idle,
+            inner_size_cmd: None,
+            retry_after_16ms: false,
+        },
+        HostSizeSync::CheckParent => {
+            let Some(((parent_w, parent_h), (child_w, child_h))) = sizes else {
+                return HostSizeStep {
+                    next_state: HostSizeSync::Idle,
+                    inner_size_cmd: None,
+                    retry_after_16ms: false,
+                };
+            };
+
+            let exp_w = (target.x * ppp).round() as i32;
+            let exp_h = (target.y * ppp).round() as i32;
+            let parent_matches_child =
+                (parent_w - child_w).abs() <= 2 && (parent_h - child_h).abs() <= 2;
+            let parent_matches_expected =
+                (parent_w - exp_w).abs() <= 4 && (parent_h - exp_h).abs() <= 4;
+
+            if parent_matches_child && parent_matches_expected {
+                return HostSizeStep {
+                    next_state: HostSizeSync::Idle,
+                    inner_size_cmd: None,
+                    retry_after_16ms: false,
+                };
+            }
+
+            // If baseview already sized the child HWND to `exp` while the host opened its parent
+            // wrapper at unscaled `getSize()` (common in Per-Monitor DPI hosts like FL Studio),
+            // first match the child to the parent so `baseview`'s size-equality guard does not
+            // swallow the subsequent `RequestTarget` `IPlugFrame::resizeView`.
+            if (child_w - exp_w).abs() <= 2 && (child_h - exp_h).abs() <= 2 {
+                let parent_logical = Vec2::new(
+                    (parent_w as f32 / ppp).max(64.0),
+                    (parent_h as f32 / ppp).max(64.0),
+                );
+                HostSizeStep {
+                    next_state: HostSizeSync::RequestTarget(target),
+                    inner_size_cmd: Some(parent_logical),
+                    retry_after_16ms: false,
+                }
+            } else {
+                HostSizeStep {
+                    next_state: HostSizeSync::VerifyParentFit {
+                        remaining_checks: 1,
+                    },
+                    inner_size_cmd: Some(target),
+                    retry_after_16ms: false,
+                }
+            }
+        }
+        HostSizeSync::RequestTarget(req_target) => HostSizeStep {
+            next_state: HostSizeSync::VerifyParentFit {
+                remaining_checks: 1,
+            },
+            inner_size_cmd: Some(req_target),
+            retry_after_16ms: false,
+        },
+        HostSizeSync::VerifyParentFit { remaining_checks } => {
+            let Some(((parent_w, parent_h), (child_w, child_h))) = sizes else {
+                return HostSizeStep {
+                    next_state: HostSizeSync::Idle,
+                    inner_size_cmd: None,
+                    retry_after_16ms: false,
+                };
+            };
+
+            if (parent_w - child_w).abs() <= 2 && (parent_h - child_h).abs() <= 2 {
+                HostSizeStep {
+                    next_state: HostSizeSync::Idle,
+                    inner_size_cmd: None,
+                    retry_after_16ms: false,
+                }
+            } else if remaining_checks > 0 {
+                HostSizeStep {
+                    next_state: HostSizeSync::VerifyParentFit {
+                        remaining_checks: remaining_checks - 1,
+                    },
+                    inner_size_cmd: None,
+                    retry_after_16ms: true,
+                }
+            } else {
+                // Host declined to grow its wrapper frame; clamp child to the host's client
+                // area so nothing clips off-screen and Windows stops re-invalidating `WM_PAINT`.
+                let fit_logical = Vec2::new(
+                    (parent_w as f32 / ppp).max(64.0),
+                    (parent_h as f32 / ppp).max(64.0),
+                );
+                HostSizeStep {
+                    next_state: HostSizeSync::Idle,
+                    inner_size_cmd: Some(fit_logical),
+                    retry_after_16ms: false,
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -232,6 +351,11 @@ pub struct VideoPlayerApp {
     free_play_scrub_sec: f64,
     last_sent_scrub_sec: f64,
     scrubbing: bool,
+    scrub_was_playing: bool,
+    last_scrub_sent_at: Option<Instant>,
+    cached_status: MediaStatus,
+    cached_status_gen: u64,
+    cached_specs: String,
     trim_drag: Option<TrimDragHandle>,
     trim_start_preview_sec: f64,
     trim_end_preview_sec: Option<f64>,
@@ -269,6 +393,11 @@ impl VideoPlayerApp {
             free_play_scrub_sec: 0.0,
             last_sent_scrub_sec: 0.0,
             scrubbing: false,
+            scrub_was_playing: false,
+            last_scrub_sent_at: None,
+            cached_status: MediaStatus::Empty,
+            cached_status_gen: u64::MAX,
+            cached_specs: String::new(),
             trim_drag: None,
             trim_start_preview_sec: 0.0,
             trim_end_preview_sec: None,
@@ -287,60 +416,43 @@ impl VideoPlayerApp {
         }
     }
 
-    fn sync_host_window_size(&mut self, ui: &mut Ui, frame: &Frame) {
-        match self.host_size_sync {
-            HostSizeSync::Idle => {}
-            HostSizeSync::CheckParent => {
-                let sizes = frame
-                    .baseview_window()
-                    .window_handle()
-                    .ok()
-                    .and_then(|h| query_parent_and_child_client_sizes(h.as_raw()));
-                let Some(((parent_w, parent_h), (child_w, child_h))) = sizes else {
-                    self.host_size_sync = HostSizeSync::Idle;
-                    return;
-                };
-
-                let target = self.initial_logical_size;
-                let ppp = ui.pixels_per_point();
-                let exp_w = (target.x * ppp).round() as i32;
-                let exp_h = (target.y * ppp).round() as i32;
-                let mismatch = (parent_w - exp_w).abs() > 2
-                    || (parent_h - exp_h).abs() > 2
-                    || (parent_w - child_w).abs() > 2
-                    || (parent_h - child_h).abs() > 2;
-                if !mismatch {
-                    self.host_size_sync = HostSizeSync::Idle;
-                    return;
-                }
-
-                // `baseview` ignores same-size `resize()` calls, so nudge by 1 px across two
-                // paints to force `IPlugFrame::resizeView` after `nice-plug` marks the editor open.
-                if (child_w - exp_w).abs() <= 1 && (child_h - exp_h).abs() <= 1 {
-                    let nudge_w = if target.x + 1.0 <= 3840.0 {
-                        target.x + 1.0
-                    } else {
-                        target.x - 1.0
-                    };
-                    self.host_size_sync = HostSizeSync::RestoreExact(target);
-                    ui.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
-                        nudge_w, target.y,
-                    )));
-                    ui.ctx().request_repaint();
-                    self.shared.repaint_notifier.request_repaint();
-                } else {
-                    self.host_size_sync = HostSizeSync::Idle;
-                    ui.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
-                }
-            }
-            HostSizeSync::RestoreExact(target) => {
-                self.host_size_sync = HostSizeSync::Idle;
-                ui.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
-            }
+    fn refresh_cached_status(&mut self) {
+        let status_gen = self.shared.media_status_gen();
+        if status_gen != self.cached_status_gen {
+            self.cached_status_gen = status_gen;
+            self.cached_status = self.shared.media_status();
+            self.cached_specs = match &self.cached_status {
+                MediaStatus::Ready { metadata } => format_metadata_specs(metadata),
+                _ => String::new(),
+            };
         }
     }
 
-    fn handle_keyboard(&mut self, ui: &Ui, frame: &mut Frame, status: &MediaStatus) {
+    fn sync_host_window_size(&mut self, ui: &mut Ui, frame: &Frame) {
+        if matches!(self.host_size_sync, HostSizeSync::Idle) {
+            return;
+        }
+        let sizes = frame
+            .baseview_window()
+            .window_handle()
+            .ok()
+            .and_then(|h| query_parent_and_child_client_sizes(h.as_raw()));
+        let step = step_host_size_sync(
+            self.host_size_sync,
+            sizes,
+            self.initial_logical_size,
+            ui.pixels_per_point(),
+        );
+        self.host_size_sync = step.next_state;
+        if let Some(cmd) = step.inner_size_cmd {
+            ui.send_viewport_cmd(egui::ViewportCommand::InnerSize(cmd));
+        }
+        if step.retry_after_16ms {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        }
+    }
+
+    fn handle_keyboard(&mut self, ui: &Ui, frame: &mut Frame) {
         let is_free_play = self.shared.params.mode.value() == PlaybackModeParam::FreePlay;
         if ui.ctx().text_edit_focused() {
             frame.set_key_capture(KeyCapture::CaptureAll);
@@ -378,28 +490,29 @@ impl VideoPlayerApp {
         });
 
         let has_duration = matches!(
-            status,
+            &self.cached_status,
             MediaStatus::Ready { metadata } if metadata.duration.is_some_and(|d| d.as_f64() > 0.0)
         );
         if toggle_space && has_duration {
+            self.scrub_was_playing = false;
             let next_playing = !self.shared.free_play_playing();
             self.shared
                 .send_free_play_command(FreePlayCommand::SetPlaying(next_playing));
         }
     }
 
-    fn update_overlay_alpha(
-        &mut self,
-        ui: &Ui,
-        root_rect: Rect,
-        status: &MediaStatus,
-        metrics: &ControlMetrics,
-    ) -> f32 {
+    fn update_overlay_alpha(&mut self, ui: &Ui, root_rect: Rect, metrics: &ControlMetrics) -> f32 {
         let now = Instant::now();
-        let dt = self
+        let raw_dt = self
             .last_overlay_tick
             .replace(now)
-            .map_or(0.0_f32, |prev| (now - prev).as_secs_f32().clamp(0.0, 0.1));
+            .map_or(0.0_f32, |prev| (now - prev).as_secs_f32());
+        // Coming out of an idle sleep: start smoothly from 1/120 s instead of jumping 0.1 s (40%).
+        let dt = if raw_dt > 0.05 {
+            1.0 / 120.0
+        } else {
+            raw_dt.max(0.0)
+        };
 
         let is_playing = self.shared.playback_target.is_playing();
         let pointer_pos = ui.input(|i| i.pointer.hover_pos());
@@ -411,7 +524,7 @@ impl VideoPlayerApp {
         let pointer_in_bottom = pointer_pos
             .is_some_and(|p| root_rect.contains(p) && p.y >= root_rect.bottom() - bottom_zone_h);
 
-        let interaction_lock = !matches!(status, MediaStatus::Ready { .. })
+        let interaction_lock = !matches!(&self.cached_status, MediaStatus::Ready { .. })
             || !is_playing
             || self.scrubbing
             || self.trim_drag.is_some()
@@ -443,8 +556,11 @@ impl VideoPlayerApp {
         dt
     }
 
-    fn pull_and_upload_frame(&mut self, ctx: &egui::Context, status: &MediaStatus) {
-        if matches!(status, MediaStatus::Empty | MediaStatus::Error { .. }) {
+    fn pull_and_upload_frame(&mut self, ctx: &egui::Context) {
+        if matches!(
+            &self.cached_status,
+            MediaStatus::Empty | MediaStatus::Error { .. }
+        ) {
             self.texture = None;
         }
         if self.frame_rx.is_none() {
@@ -571,13 +687,7 @@ impl VideoPlayerApp {
         }
     }
 
-    fn render_video_canvas(
-        &mut self,
-        ui: &mut Ui,
-        root_rect: Rect,
-        status: &MediaStatus,
-        metrics: &ControlMetrics,
-    ) {
+    fn render_video_canvas(&mut self, ui: &mut Ui, root_rect: Rect, metrics: &ControlMetrics) {
         let canvas_bg = if self.texture.is_some() {
             BG_VIDEO
         } else {
@@ -587,7 +697,7 @@ impl VideoPlayerApp {
         self.update_viewport_hint(ui, root_rect);
 
         if let Some(tex) = &self.texture {
-            let aspect = match status {
+            let aspect = match &self.cached_status {
                 MediaStatus::Ready { metadata } if metadata.height > 0 => {
                     metadata.width as f32 / metadata.height as f32
                 }
@@ -600,13 +710,13 @@ impl VideoPlayerApp {
             Image::new(SizedTexture::new(tex.id(), fitted.size())).paint_at(ui, fitted);
         } else {
             let bottom_reserved = metrics.bottom_content_height() + 8.0;
-            let top_clear = if matches!(status, MediaStatus::Empty) {
+            let top_clear = if matches!(&self.cached_status, MediaStatus::Empty) {
                 root_rect.top()
             } else {
                 (root_rect.top() + metrics.header_h + 4.0).min(root_rect.bottom())
             };
             let bottom_clear = (root_rect.bottom() - bottom_reserved).max(top_clear);
-            let prompt = match status {
+            let prompt = match &self.cached_status {
                 MediaStatus::Loading { path } => {
                     format!("Loading {}...", file_name_str(path))
                 }
@@ -633,14 +743,8 @@ impl VideoPlayerApp {
         }
     }
 
-    fn render_top_overlay(
-        &mut self,
-        ui: &mut Ui,
-        root_rect: Rect,
-        status: &MediaStatus,
-        metrics: &ControlMetrics,
-    ) {
-        if matches!(status, MediaStatus::Empty) {
+    fn render_top_overlay(&mut self, ui: &mut Ui, root_rect: Rect, metrics: &ControlMetrics) {
+        if matches!(&self.cached_status, MediaStatus::Empty) {
             self.dismissed_error = None;
             return;
         }
@@ -649,7 +753,8 @@ impl VideoPlayerApp {
             return;
         }
 
-        let y_off = -8.0 * (1.0 - alpha);
+        let eased = ease_out_cubic(alpha);
+        let y_off = -8.0 * (1.0 - eased);
         let grad_h = 96.0_f32.min(root_rect.height() * 0.36);
         let grad_rect = Rect::from_min_size(
             pos2(root_rect.left(), root_rect.top() + y_off),
@@ -669,7 +774,7 @@ impl VideoPlayerApp {
 
         // 1) Optional Clear button (trash icon + "Clear" label) on far right.
         if matches!(
-            status,
+            &self.cached_status,
             MediaStatus::Ready { .. } | MediaStatus::Error { .. }
         ) {
             let clear_h = if metrics.btn >= 28.0 { 28.0 } else { 24.0 };
@@ -687,11 +792,13 @@ impl VideoPlayerApp {
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-            let fg_base = if resp.hovered() {
-                CLEAR_HOVER_FG
-            } else {
-                TEXT_PRIMARY
-            };
+            let hover_t = ui.ctx().animate_bool_with_time_and_easing(
+                resp.id,
+                resp.hovered(),
+                0.12,
+                egui::emath::easing::cubic_out,
+            );
+            let fg_base = lerp_color_rgb(TEXT_PRIMARY, CLEAR_HOVER_FG, hover_t);
             let fg = with_alpha(fg_base, alpha);
             if metrics.show_clear_text {
                 paint_trash_icon(
@@ -712,6 +819,7 @@ impl VideoPlayerApp {
             }
             if resp.clicked() {
                 self.scrubbing = false;
+                self.scrub_was_playing = false;
                 self.trim_drag = None;
                 self.trim_start_preview_sec = 0.0;
                 self.trim_end_preview_sec = None;
@@ -721,14 +829,13 @@ impl VideoPlayerApp {
         }
 
         // 2) Optional non-wrapping video specs to the left of Clear.
-        if metrics.show_specs
-            && let MediaStatus::Ready { metadata } = status
-        {
-            let specs = format_metadata_specs(metadata);
+        if metrics.show_specs && !self.cached_specs.is_empty() {
             let specs_color = with_alpha(TEXT_SECONDARY, alpha);
-            let galley =
-                ui.painter()
-                    .layout_no_wrap(specs, FontId::proportional(12.0), specs_color);
+            let galley = ui.painter().layout_no_wrap(
+                self.cached_specs.clone(),
+                FontId::proportional(12.0),
+                specs_color,
+            );
             let specs_w = galley.size().x;
             if right_cursor - specs_w > content_left + 110.0 {
                 let specs_pos = pos2(
@@ -746,7 +853,7 @@ impl VideoPlayerApp {
             pos2(content_left, header_center_y - 12.0),
             pos2(title_max_x, header_center_y + 12.0),
         );
-        let (title_text, title_color) = match status {
+        let (title_text, title_color) = match &self.cached_status {
             MediaStatus::Empty => ("No video loaded".to_string(), TEXT_MUTED),
             MediaStatus::Loading { path } => {
                 (format!("Loading {}...", file_name_str(path)), TEXT_PRIMARY)
@@ -783,7 +890,7 @@ impl VideoPlayerApp {
         );
 
         // 4) Error banner below header if un-dismissed.
-        if let MediaStatus::Error { message, .. } = status
+        if let MediaStatus::Error { message, .. } = &self.cached_status
             && self.dismissed_error.as_deref() != Some(message.as_str())
         {
             let banner_rect = Rect::from_min_max(
@@ -810,10 +917,20 @@ impl VideoPlayerApp {
             if dismiss_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
+            let dismiss_hover_t = ui.ctx().animate_bool_with_time_and_easing(
+                dismiss_resp.id,
+                dismiss_resp.hovered(),
+                0.12,
+                egui::emath::easing::cubic_out,
+            );
             ui.painter().rect_filled(
                 dismiss_rect,
                 CornerRadius::same(4),
-                hover_brighten(BTN_NEUTRAL, dismiss_resp.hovered()),
+                lerp_color_rgb(
+                    BTN_NEUTRAL,
+                    hover_brighten(BTN_NEUTRAL, true),
+                    dismiss_hover_t,
+                ),
             );
             ui.painter().text(
                 dismiss_rect.center(),
@@ -842,7 +959,7 @@ impl VideoPlayerApp {
             if dismiss_resp.clicked() {
                 self.dismissed_error = Some(message.clone());
             }
-        } else if !matches!(status, MediaStatus::Error { .. }) {
+        } else if !matches!(&self.cached_status, MediaStatus::Error { .. }) {
             self.dismissed_error = None;
         }
     }
@@ -851,12 +968,11 @@ impl VideoPlayerApp {
         &mut self,
         ui: &mut Ui,
         root_rect: Rect,
-        status: &MediaStatus,
         metrics: &ControlMetrics,
         dt: f32,
         setter: &ParamSetter<'_>,
     ) {
-        let duration_sec = match status {
+        let duration_sec = match &self.cached_status {
             MediaStatus::Ready { metadata } => metadata.duration.map_or(0.0, Seconds::as_f64),
             _ => 0.0,
         };
@@ -867,14 +983,19 @@ impl VideoPlayerApp {
             if self.scrubbing {
                 self.free_play_scrub_sec.clamp(0.0, duration_sec.max(0.0))
             } else {
-                let live = self.shared.free_play_position_sec();
+                let live = if self.shared.playback_target.is_playing() {
+                    self.shared.playback_target.live_playhead_seconds()
+                } else {
+                    self.shared.free_play_position_sec()
+                };
                 self.free_play_scrub_sec = live.clamp(0.0, duration_sec.max(0.0));
                 self.free_play_scrub_sec
             }
         } else {
             self.scrubbing = false;
+            self.scrub_was_playing = false;
             self.trim_drag = None;
-            let pos = self.shared.playback_target.playhead_seconds();
+            let pos = self.shared.playback_target.live_playhead_seconds();
             if duration_sec > 0.0 {
                 pos.clamp(0.0, duration_sec)
             } else {
@@ -904,7 +1025,8 @@ impl VideoPlayerApp {
             return;
         }
 
-        let y_off = 8.0 * (1.0 - alpha);
+        let eased = ease_out_cubic(alpha);
+        let y_off = 8.0 * (1.0 - eased);
         let content_h = metrics.bottom_content_height();
         let grad_h = 210.0_f32
             .min(root_rect.height() * 0.62)
@@ -961,8 +1083,19 @@ impl VideoPlayerApp {
         set_hover_tooltip(&open_resp, "Open video file (or drag & drop onto viewport)");
         if !picker_busy && open_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            ui.painter()
-                .rect_filled(open_rect, btn_r, with_alpha(GLASS_BTN_HOVER, alpha));
+        }
+        let open_hover_t = ui.ctx().animate_bool_with_time_and_easing(
+            open_resp.id,
+            !picker_busy && open_resp.hovered(),
+            0.12,
+            egui::emath::easing::cubic_out,
+        );
+        if open_hover_t > 0.01 {
+            ui.painter().rect_filled(
+                open_rect,
+                btn_r,
+                with_alpha(GLASS_BTN_HOVER, alpha * open_hover_t),
+            );
         }
         let open_fg = if picker_busy {
             BTN_DISABLED_FG
@@ -1004,8 +1137,19 @@ impl VideoPlayerApp {
         set_hover_tooltip(&mute_resp, if muted { "Unmute (Muted)" } else { "Mute" });
         if mute_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            ui.painter()
-                .rect_filled(mute_rect, btn_r, with_alpha(GLASS_BTN_HOVER, alpha));
+        }
+        let mute_hover_t = ui.ctx().animate_bool_with_time_and_easing(
+            mute_resp.id,
+            mute_resp.hovered(),
+            0.12,
+            egui::emath::easing::cubic_out,
+        );
+        if mute_hover_t > 0.01 {
+            ui.painter().rect_filled(
+                mute_rect,
+                btn_r,
+                with_alpha(GLASS_BTN_HOVER, alpha * mute_hover_t),
+            );
         }
         paint_mute_icon(ui, mute_rect.center(), icon_scale, muted, alpha);
         if mute_resp.clicked() {
@@ -1080,8 +1224,19 @@ impl VideoPlayerApp {
         set_hover_tooltip(&play_resp, play_tip);
         if interactive_free_play && play_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            ui.painter()
-                .rect_filled(play_rect, btn_r, with_alpha(GLASS_BTN_HOVER, alpha));
+        }
+        let play_hover_t = ui.ctx().animate_bool_with_time_and_easing(
+            play_resp.id,
+            interactive_free_play && play_resp.hovered(),
+            0.12,
+            egui::emath::easing::cubic_out,
+        );
+        if play_hover_t > 0.01 {
+            ui.painter().rect_filled(
+                play_rect,
+                btn_r,
+                with_alpha(GLASS_BTN_HOVER, alpha * play_hover_t),
+            );
         }
         let play_fg = if interactive_free_play {
             TEXT_PRIMARY
@@ -1104,6 +1259,7 @@ impl VideoPlayerApp {
             );
         }
         if interactive_free_play && play_resp.clicked() {
+            self.scrub_was_playing = false;
             self.shared
                 .send_free_play_command(FreePlayCommand::SetPlaying(!is_playing));
         }
@@ -1130,8 +1286,19 @@ impl VideoPlayerApp {
         set_hover_tooltip(&stop_resp, stop_tip);
         if interactive_free_play && stop_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            ui.painter()
-                .rect_filled(stop_rect, btn_r, with_alpha(GLASS_BTN_HOVER, alpha));
+        }
+        let stop_hover_t = ui.ctx().animate_bool_with_time_and_easing(
+            stop_resp.id,
+            interactive_free_play && stop_resp.hovered(),
+            0.12,
+            egui::emath::easing::cubic_out,
+        );
+        if stop_hover_t > 0.01 {
+            ui.painter().rect_filled(
+                stop_rect,
+                btn_r,
+                with_alpha(GLASS_BTN_HOVER, alpha * stop_hover_t),
+            );
         }
         let stop_fg = if interactive_free_play {
             TEXT_PRIMARY
@@ -1146,6 +1313,7 @@ impl VideoPlayerApp {
         );
         if interactive_free_play && stop_resp.clicked() {
             self.scrubbing = false;
+            self.scrub_was_playing = false;
             self.free_play_scrub_sec = final_start;
             self.last_sent_scrub_sec = final_start;
             self.shared.send_free_play_command(FreePlayCommand::Stop);
@@ -1203,20 +1371,44 @@ impl VideoPlayerApp {
         set_hover_tooltip(&fp_resp, fp_tip);
         if fp_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            ui.painter()
-                .rect_filled(fp_rect, btn_r, with_alpha(GLASS_BTN_HOVER, alpha));
         }
-        let fp_fg = if is_free_play {
-            TOGGLE_ON_FG
-        } else {
-            TEXT_SECONDARY
-        };
-        if is_free_play {
-            paint_soft_glow(ui, fp_rect.center(), btn * 0.34, TOGGLE_ON_FG, alpha);
+        let fp_hover_t = ui.ctx().animate_bool_with_time_and_easing(
+            fp_resp.id,
+            fp_resp.hovered(),
+            0.12,
+            egui::emath::easing::cubic_out,
+        );
+        if fp_hover_t > 0.01 {
+            ui.painter().rect_filled(
+                fp_rect,
+                btn_r,
+                with_alpha(GLASS_BTN_HOVER, alpha * fp_hover_t),
+            );
+        }
+        let fp_active_t = ui.ctx().animate_bool_with_time_and_easing(
+            fp_resp.id.with("active"),
+            is_free_play,
+            0.16,
+            egui::emath::easing::cubic_out,
+        );
+        let fp_fg = lerp_color_rgb(TEXT_SECONDARY, TOGGLE_ON_FG, fp_active_t);
+        if fp_active_t > 0.01 {
+            paint_soft_glow(
+                ui,
+                fp_rect.center(),
+                btn * 0.34,
+                TOGGLE_ON_FG,
+                alpha * fp_active_t,
+            );
         }
         paint_freeplay_icon(ui, fp_rect.center(), icon_scale, with_alpha(fp_fg, alpha));
-        if is_free_play {
-            paint_active_btn_dot(ui, fp_rect, btn, with_alpha(fp_fg, alpha));
+        if fp_active_t > 0.01 {
+            paint_active_btn_dot(
+                ui,
+                fp_rect,
+                btn,
+                with_alpha(TOGGLE_ON_FG, alpha * fp_active_t),
+            );
         }
         if fp_resp.clicked() {
             let next = if is_free_play {
@@ -1246,16 +1438,35 @@ impl VideoPlayerApp {
         set_hover_tooltip(&loop_resp, loop_tip);
         if loop_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            ui.painter()
-                .rect_filled(loop_rect, btn_r, with_alpha(GLASS_BTN_HOVER, alpha));
         }
-        let loop_fg = if loop_enabled {
-            TOGGLE_ON_FG
-        } else {
-            TEXT_SECONDARY
-        };
-        if loop_enabled {
-            paint_soft_glow(ui, loop_rect.center(), btn * 0.34, TOGGLE_ON_FG, alpha);
+        let loop_hover_t = ui.ctx().animate_bool_with_time_and_easing(
+            loop_resp.id,
+            loop_resp.hovered(),
+            0.12,
+            egui::emath::easing::cubic_out,
+        );
+        if loop_hover_t > 0.01 {
+            ui.painter().rect_filled(
+                loop_rect,
+                btn_r,
+                with_alpha(GLASS_BTN_HOVER, alpha * loop_hover_t),
+            );
+        }
+        let loop_active_t = ui.ctx().animate_bool_with_time_and_easing(
+            loop_resp.id.with("active"),
+            loop_enabled,
+            0.16,
+            egui::emath::easing::cubic_out,
+        );
+        let loop_fg = lerp_color_rgb(TEXT_SECONDARY, TOGGLE_ON_FG, loop_active_t);
+        if loop_active_t > 0.01 {
+            paint_soft_glow(
+                ui,
+                loop_rect.center(),
+                btn * 0.34,
+                TOGGLE_ON_FG,
+                alpha * loop_active_t,
+            );
         }
         paint_loop_icon(
             ui,
@@ -1263,8 +1474,13 @@ impl VideoPlayerApp {
             icon_scale,
             with_alpha(loop_fg, alpha),
         );
-        if loop_enabled {
-            paint_active_btn_dot(ui, loop_rect, btn, with_alpha(loop_fg, alpha));
+        if loop_active_t > 0.01 {
+            paint_active_btn_dot(
+                ui,
+                loop_rect,
+                btn,
+                with_alpha(TOGGLE_ON_FG, alpha * loop_active_t),
+            );
         }
         if loop_resp.clicked() {
             setter.begin_set_parameter(&self.shared.params.free_play_loop);
@@ -1325,8 +1541,18 @@ impl VideoPlayerApp {
             if interactive_free_play && start_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
+            let start_hover_t = ui.ctx().animate_bool_with_time_and_easing(
+                start_resp.id,
+                interactive_free_play && start_resp.hovered(),
+                0.12,
+                egui::emath::easing::cubic_out,
+            );
             let start_fg = if interactive_free_play {
-                hover_brighten(TRIM_START_BTN, start_resp.hovered())
+                lerp_color_rgb(
+                    TRIM_START_BTN,
+                    hover_brighten(TRIM_START_BTN, true),
+                    start_hover_t,
+                )
             } else {
                 TEXT_MUTED
             };
@@ -1380,8 +1606,18 @@ impl VideoPlayerApp {
             if interactive_free_play && end_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
+            let end_hover_t = ui.ctx().animate_bool_with_time_and_easing(
+                end_resp.id,
+                interactive_free_play && end_resp.hovered(),
+                0.12,
+                egui::emath::easing::cubic_out,
+            );
             let end_fg = if interactive_free_play {
-                hover_brighten(TRIM_END_BTN, end_resp.hovered())
+                lerp_color_rgb(
+                    TRIM_END_BTN,
+                    hover_brighten(TRIM_END_BTN, true),
+                    end_hover_t,
+                )
             } else {
                 TEXT_MUTED
             };
@@ -1524,11 +1760,7 @@ impl VideoPlayerApp {
         let hover_active =
             duration_sec > 0.0 && (resp.hovered() || self.scrubbing || self.trim_drag.is_some());
         let hover_target = if hover_active { 1.0_f32 } else { 0.0_f32 };
-        if step_overlay_alpha(
-            &mut self.seek_hover_t,
-            hover_target,
-            dt / SEEK_HOVER_ANIM_DURATION_SEC,
-        ) {
+        if step_exp_smooth(&mut self.seek_hover_t, hover_target, SEEK_HOVER_SPEED, dt) {
             ui.ctx().request_repaint();
         }
         let rail_half_h = 2.0_f32;
@@ -1601,6 +1833,11 @@ impl VideoPlayerApp {
                     } else {
                         self.trim_drag = None;
                         self.scrubbing = true;
+                        self.scrub_was_playing = self.shared.free_play_playing();
+                        if self.scrub_was_playing {
+                            self.shared
+                                .send_free_play_command(FreePlayCommand::SetPlaying(false));
+                        }
                     }
                 }
 
@@ -1635,11 +1872,17 @@ impl VideoPlayerApp {
                         None => {
                             self.free_play_scrub_sec = target_sec;
                             self.scrubbing = resp.dragged();
+                            let now = Instant::now();
+                            let interval_ok = self
+                                .last_scrub_sent_at
+                                .is_none_or(|t| now.duration_since(t) >= SCRUB_SEND_MIN_INTERVAL);
                             if resp.clicked()
-                                || (target_sec - self.last_sent_scrub_sec).abs()
-                                    >= SCRUB_SEEK_MIN_STEP_SEC
+                                || (interval_ok
+                                    && (target_sec - self.last_sent_scrub_sec).abs()
+                                        >= SCRUB_SEEK_MIN_STEP_SEC)
                             {
                                 self.last_sent_scrub_sec = target_sec;
+                                self.last_scrub_sent_at = Some(now);
                                 self.shared.send_free_play_command(FreePlayCommand::Seek(
                                     Seconds::clamped(target_sec),
                                 ));
@@ -1662,9 +1905,15 @@ impl VideoPlayerApp {
                             self.scrubbing = false;
                             let target_sec = self.free_play_scrub_sec.clamp(0.0, duration_sec);
                             self.last_sent_scrub_sec = target_sec;
+                            self.last_scrub_sent_at = Some(Instant::now());
                             self.shared.send_free_play_command(FreePlayCommand::Seek(
                                 Seconds::clamped(target_sec),
                             ));
+                            if self.scrub_was_playing {
+                                self.scrub_was_playing = false;
+                                self.shared
+                                    .send_free_play_command(FreePlayCommand::SetPlaying(true));
+                            }
                         }
                         None => {}
                     }
@@ -1771,12 +2020,18 @@ impl VideoPlayerApp {
             }
         }
 
-        let thumb_radius = thumb_base * (1.0 + 0.3 * self.seek_hover_t);
+        let seek_hover_eased = ease_out_cubic(self.seek_hover_t);
+        let thumb_radius = thumb_base * (1.0 + 0.3 * seek_hover_eased);
         let thumb_color = if duration_sec > 0.0 {
-            hover_brighten(
-                ACCENT_ORANGE,
-                interactive && (resp.hovered() || self.scrubbing),
-            )
+            if interactive {
+                lerp_color_rgb(
+                    ACCENT_ORANGE,
+                    hover_brighten(ACCENT_ORANGE, true),
+                    seek_hover_eased,
+                )
+            } else {
+                ACCENT_ORANGE
+            }
         } else {
             BTN_DISABLED_FG
         };
@@ -1865,10 +2120,18 @@ impl VideoPlayerApp {
             } else {
                 CursorIcon::PointingHand
             });
+        }
+        let knob_hover_t = ui.ctx().animate_bool_with_time_and_easing(
+            resp.id,
+            resp.hovered() || self.knob_dragging,
+            0.12,
+            egui::emath::easing::cubic_out,
+        );
+        if knob_hover_t > 0.01 {
             ui.painter().rect_filled(
                 rect,
                 metrics.btn_circle_radius(),
-                with_alpha(GLASS_BTN_HOVER, alpha),
+                with_alpha(GLASS_BTN_HOVER, alpha * knob_hover_t),
             );
         }
 
@@ -1934,6 +2197,9 @@ impl NiceEguiApp for VideoPlayerApp {
         });
         frame.set_clear_color(egui::Rgba::from_rgb(0.125, 0.149, 0.169));
 
+        if self.frame_rx.is_none() {
+            self.frame_rx = self.shared.take_pending_frame_rx();
+        }
         self.drop_target = None;
         self.texture = None;
         self.egui_ctx = None;
@@ -1943,6 +2209,9 @@ impl NiceEguiApp for VideoPlayerApp {
         self.pending_viewport_hint = None;
         self.knob_dragging = false;
         self.scrubbing = false;
+        self.scrub_was_playing = false;
+        self.last_scrub_sent_at = None;
+        self.cached_status_gen = u64::MAX;
         self.trim_drag = None;
         self.top_overlay_alpha = 1.0;
         self.bottom_overlay_alpha = 1.0;
@@ -1953,6 +2222,8 @@ impl NiceEguiApp for VideoPlayerApp {
         self.applied_size_restore_gen = self.shared.params.editor_size.restore_gen();
         let (w, h) = self.shared.params.editor_size.get();
         self.initial_logical_size = Vec2::new(w, h);
+        // Reconcile parent vs child client dimensions on every editor open so high-DPI hosts
+        // that open at unscaled `getSize()` neither clip the UI nor leave child > parent.
         self.host_size_sync = HostSizeSync::CheckParent;
         self.resize_start_size = None;
 
@@ -1977,7 +2248,9 @@ impl NiceEguiApp for VideoPlayerApp {
         let size_gen = self.shared.params.editor_size.restore_gen();
         if size_gen != self.applied_size_restore_gen {
             self.applied_size_restore_gen = size_gen;
-            self.host_size_sync = HostSizeSync::Idle;
+            self.host_size_sync = HostSizeSync::VerifyParentFit {
+                remaining_checks: 3,
+            };
             let (w, h) = self.shared.params.editor_size.get();
             self.initial_logical_size = Vec2::new(w, h);
             ui.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(w, h)));
@@ -1985,11 +2258,11 @@ impl NiceEguiApp for VideoPlayerApp {
             self.sync_host_window_size(ui, frame);
         }
 
-        let status = self.shared.media_status();
-        self.handle_keyboard(ui, frame, &status);
+        self.refresh_cached_status();
+        self.handle_keyboard(ui, frame);
 
         let ctx_clone = ui.ctx().clone();
-        self.pull_and_upload_frame(&ctx_clone, &status);
+        self.pull_and_upload_frame(&ctx_clone);
 
         // Keep `CentralPanel::default()` outer margin seamlessly matching the canvas.
         let panel_bg = if self.texture.is_some() {
@@ -2000,7 +2273,12 @@ impl NiceEguiApp for VideoPlayerApp {
         ui.style_mut().visuals.panel_fill = panel_bg;
 
         if self.shared.playback_target.is_playing() {
-            ui.ctx().request_repaint_after(PLAYHEAD_REFRESH_INTERVAL);
+            let interval = if self.bottom_overlay_alpha > 0.01 {
+                PLAYHEAD_REFRESH_INTERVAL
+            } else {
+                PLAYHEAD_MINI_REFRESH_INTERVAL
+            };
+            ui.ctx().request_repaint_after(interval);
         }
 
         let Some(gui_ctx) = self.gui_context.clone() else {
@@ -2013,10 +2291,10 @@ impl NiceEguiApp for VideoPlayerApp {
             .show(ui, |ui| {
                 let root_rect = ui.clip_rect();
                 let metrics = ControlMetrics::for_size(root_rect.width(), root_rect.height());
-                let dt = self.update_overlay_alpha(ui, root_rect, &status, &metrics);
-                self.render_video_canvas(ui, root_rect, &status, &metrics);
-                self.render_top_overlay(ui, root_rect, &status, &metrics);
-                self.render_bottom_overlay(ui, root_rect, &status, &metrics, dt, &setter);
+                let dt = self.update_overlay_alpha(ui, root_rect, &metrics);
+                self.render_video_canvas(ui, root_rect, &metrics);
+                self.render_top_overlay(ui, root_rect, &metrics);
+                self.render_bottom_overlay(ui, root_rect, &metrics, dt, &setter);
                 handle_invisible_resize_corner(ui, root_rect, &mut self.resize_start_size);
             });
     }
@@ -2031,6 +2309,9 @@ impl NiceEguiApp for VideoPlayerApp {
     }
 
     fn editor_closed(&mut self) {
+        if let Some(rx) = self.frame_rx.take() {
+            self.shared.return_frame_rx(rx);
+        }
         self.drop_target = None;
         self.texture = None;
         self.egui_ctx = None;
@@ -2038,9 +2319,19 @@ impl NiceEguiApp for VideoPlayerApp {
         self.pending_viewport_hint = None;
         self.knob_dragging = false;
         self.scrubbing = false;
+        self.scrub_was_playing = false;
+        self.last_scrub_sent_at = None;
         self.trim_drag = None;
         self.host_size_sync = HostSizeSync::Idle;
         self.resize_start_size = None;
+    }
+}
+
+impl Drop for VideoPlayerApp {
+    fn drop(&mut self) {
+        if let Some(rx) = self.frame_rx.take() {
+            self.shared.return_frame_rx(rx);
+        }
     }
 }
 
@@ -2114,6 +2405,29 @@ fn volume_arc_color(norm: f32) -> Color32 {
     KNOB_RED
 }
 
+#[inline]
+fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+fn step_exp_smooth(current: &mut f32, target: f32, speed: f32, dt: f32) -> bool {
+    let diff = target - *current;
+    if diff.abs() <= 0.002 {
+        *current = target;
+        false
+    } else {
+        let factor = 1.0 - (-speed * dt.max(0.0)).exp();
+        *current += diff * factor;
+        if (target - *current).abs() <= 0.002 {
+            *current = target;
+            false
+        } else {
+            true
+        }
+    }
+}
+
 fn step_zone_overlay(
     alpha: &mut f32,
     last_active_at: &mut Option<Instant>,
@@ -2123,8 +2437,7 @@ fn step_zone_overlay(
 ) -> Option<Duration> {
     if active {
         *last_active_at = Some(now);
-        let step = dt / OVERLAY_FADE_DURATION_SEC;
-        if step_overlay_alpha(alpha, 1.0, step) {
+        if step_exp_smooth(alpha, 1.0, OVERLAY_FADE_SPEED_IN, dt) {
             Some(Duration::ZERO)
         } else {
             None
@@ -2133,34 +2446,16 @@ fn step_zone_overlay(
         let anchor = *last_active_at.get_or_insert(now);
         let elapsed = now.saturating_duration_since(anchor);
         if elapsed < OVERLAY_HOLD_DELAY {
-            if step_overlay_alpha(alpha, 1.0, dt / OVERLAY_FADE_DURATION_SEC) {
+            if step_exp_smooth(alpha, 1.0, OVERLAY_FADE_SPEED_IN, dt) {
                 Some(Duration::ZERO)
             } else {
                 Some(OVERLAY_HOLD_DELAY - elapsed)
             }
+        } else if step_exp_smooth(alpha, 0.0, OVERLAY_FADE_SPEED_OUT, dt) {
+            Some(Duration::ZERO)
         } else {
-            let step = dt / OVERLAY_FADE_DURATION_SEC;
-            if step_overlay_alpha(alpha, 0.0, step) {
-                Some(Duration::ZERO)
-            } else {
-                None
-            }
+            None
         }
-    }
-}
-
-fn step_overlay_alpha(current: &mut f32, target: f32, step: f32) -> bool {
-    let diff = target - *current;
-    if diff.abs() <= 0.005 {
-        *current = target;
-        false
-    } else {
-        if diff > 0.0 {
-            *current = (*current + step).min(target);
-        } else {
-            *current = (*current - step).max(target);
-        }
-        true
     }
 }
 
@@ -2738,8 +3033,8 @@ mod tests {
             &mut alpha,
             &mut anchor,
             false,
-            t0 + OVERLAY_HOLD_DELAY + Duration::from_millis(400),
-            0.25,
+            t0 + OVERLAY_HOLD_DELAY + Duration::from_millis(750),
+            0.65,
         );
         assert_eq!(alpha, 0.0);
 
@@ -2766,5 +3061,50 @@ mod tests {
         let mid_yr = color_for_db(9.0);
         assert!(mid_yr.g() < KNOB_YELLOW.g() && mid_yr.g() > KNOB_RED.g());
         assert_eq!(color_for_db(12.0), KNOB_RED);
+    }
+
+    #[test]
+    fn host_size_sync_handles_dpi_mismatch_and_host_denial() {
+        let target = Vec2::new(800.0, 500.0);
+
+        // 100% DPI or already synchronized host: immediate Idle with zero commands.
+        let s0 = step_host_size_sync(
+            HostSizeSync::CheckParent,
+            Some(((800, 500), (800, 500))),
+            target,
+            1.0,
+        );
+        assert_eq!(s0.next_state, HostSizeSync::Idle);
+        assert_eq!(s0.inner_size_cmd, None);
+
+        // 125% DPI where host opened at 800x500 while baseview created 1000x625 child:
+        // shrinks child to parent (640x400 logical) first, then requests exact target (800x500),
+        // then settles cleanly when host honors resizeView to 1000x625.
+        let s1 = step_host_size_sync(
+            HostSizeSync::CheckParent,
+            Some(((800, 500), (1000, 625))),
+            target,
+            1.25,
+        );
+        assert_eq!(s1.next_state, HostSizeSync::RequestTarget(target));
+        assert_eq!(s1.inner_size_cmd, Some(Vec2::new(640.0, 400.0)));
+
+        let s2 = step_host_size_sync(s1.next_state, Some(((800, 500), (800, 500))), target, 1.25);
+        assert_eq!(s2.inner_size_cmd, Some(target));
+        let s3 = step_host_size_sync(
+            s2.next_state,
+            Some(((1000, 625), (1000, 625))),
+            target,
+            1.25,
+        );
+        assert_eq!(s3.next_state, HostSizeSync::Idle);
+        assert_eq!(s3.inner_size_cmd, None);
+
+        // Host denies resize (parent stays 800x500): retries once, then clamps child to 640x400.
+        let d1 = step_host_size_sync(s2.next_state, Some(((800, 500), (1000, 625))), target, 1.25);
+        assert!(d1.retry_after_16ms);
+        let d2 = step_host_size_sync(d1.next_state, Some(((800, 500), (1000, 625))), target, 1.25);
+        assert_eq!(d2.next_state, HostSizeSync::Idle);
+        assert_eq!(d2.inner_size_cmd, Some(Vec2::new(640.0, 400.0)));
     }
 }

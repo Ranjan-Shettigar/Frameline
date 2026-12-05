@@ -229,13 +229,38 @@ mod tests {
             other => panic!("expected ContinuePlaying on small drift, got {other:?}"),
         }
 
-        // Large +250 ms forward jump emits hard Seek.
-        let jump_samples = small_drift_samples + 512 + 12_000;
-        match ctrl.update_block(snap(true, Some(jump_samples)), 512) {
+        // Minor -5 ms backward DAW PPQ/buffer jitter (<15 ms) stays ContinuePlaying.
+        let minor_back_jitter = small_drift_samples + 512 - 240;
+        match ctrl.update_block(snap(true, Some(minor_back_jitter)), 512) {
+            SyncAction::ContinuePlaying {
+                drift_sec, epoch, ..
+            } => {
+                assert!((drift_sec + 0.005).abs() < 1e-9);
+                assert_eq!(epoch, e2);
+            }
+            other => panic!("expected ContinuePlaying on minor backward jitter, got {other:?}"),
+        }
+
+        // Real -30 ms backward jump (>15 ms) emits hard Seek.
+        let real_back_jump = minor_back_jitter + 512 - 1_440;
+        let e3 = match ctrl.update_block(snap(true, Some(real_back_jump)), 512) {
             SyncAction::Seek {
                 epoch, play_after, ..
             } => {
                 assert!(epoch > e2);
+                assert!(play_after);
+                epoch
+            }
+            other => panic!("expected Seek on real backward jump, got {other:?}"),
+        };
+
+        // Large +250 ms forward jump emits hard Seek.
+        let jump_samples = real_back_jump + 512 + 12_000;
+        match ctrl.update_block(snap(true, Some(jump_samples)), 512) {
+            SyncAction::Seek {
+                epoch, play_after, ..
+            } => {
+                assert!(epoch > e3);
                 assert!(play_after);
             }
             other => panic!("expected Seek on large forward jump, got {other:?}"),

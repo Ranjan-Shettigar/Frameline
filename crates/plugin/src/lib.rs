@@ -176,9 +176,22 @@ impl SharedPluginState {
             .map_or(MediaStatus::Empty, MediaEngine::status)
     }
 
+    /// Returns the monotonic status generation without cloning `MediaStatus`.
+    pub fn media_status_gen(&self) -> u64 {
+        self.media_engine
+            .lock()
+            .as_ref()
+            .map_or(0, MediaEngine::status_gen)
+    }
+
     /// Takes the initial [`FrameReceiver`] once for the editor UI.
     pub fn take_pending_frame_rx(&self) -> Option<FrameReceiver> {
         self.pending_frame_rx.lock().take()
+    }
+
+    /// Returns the `FrameReceiver` when the editor closes so reopening restores frames immediately.
+    pub fn return_frame_rx(&self, rx: FrameReceiver) {
+        *self.pending_frame_rx.lock() = Some(rx);
     }
 
     fn take_pending_audio_rx(&self) -> Option<rtrb::Consumer<AudioFrame>> {
@@ -326,7 +339,7 @@ impl Plugin for VideoPlayerPlugin {
                     max_size: None,
                 },
             },
-            repaint_poll_interval: Duration::from_secs_f64(1.0 / 64.0),
+            repaint_poll_interval: Duration::from_millis(8),
         };
         create_egui_editor(
             egui_state,
@@ -352,6 +365,7 @@ impl Plugin for VideoPlayerPlugin {
         self.audio_output.configure(rate);
 
         self.shared.ensure_media_engine_started();
+        prewarm_shared_wgpu_async();
         if let Some(rx) = self.shared.take_pending_audio_rx() {
             self.audio_rx = Some(rx);
         }
@@ -537,52 +551,124 @@ pub fn mode_param_roundtrip(mode: PlaybackMode) -> PlaybackMode {
     PlaybackModeParam::from(mode).into()
 }
 
-fn build_graphics_config() -> nice_plug_egui::GraphicsConfig {
-    let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
-    setup.power_preference = egui_wgpu::wgpu::PowerPreference::from_env()
-        .unwrap_or(egui_wgpu::wgpu::PowerPreference::LowPower);
+struct CachedWgpuContext {
+    instance: egui_wgpu::wgpu::Instance,
+    adapter: egui_wgpu::wgpu::Adapter,
+    device: egui_wgpu::wgpu::Device,
+    queue: egui_wgpu::wgpu::Queue,
+}
 
-    #[cfg(target_os = "windows")]
-    if std::env::var_os("WGPU_BACKEND").is_none() && std::env::var_os("WGPU_POWER_PREF").is_none() {
-        setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
-            adapters
-                .iter()
-                .filter(|adapter| surface.is_none_or(|s| adapter.is_surface_supported(s)))
-                .min_by_key(|adapter| {
-                    let info = adapter.get_info();
-                    let is_software = match info.device_type {
-                        egui_wgpu::wgpu::DeviceType::IntegratedGpu
-                        | egui_wgpu::wgpu::DeviceType::DiscreteGpu => 0_u8,
-                        _ => 1_u8,
-                    };
-                    let backend_rank = match info.backend {
-                        egui_wgpu::wgpu::Backend::Dx12 => 0_u8,
-                        egui_wgpu::wgpu::Backend::Vulkan => 1_u8,
-                        egui_wgpu::wgpu::Backend::Gl => 2_u8,
-                        _ => 3_u8,
-                    };
-                    let device_rank = match info.device_type {
-                        egui_wgpu::wgpu::DeviceType::IntegratedGpu => 0_u8,
-                        egui_wgpu::wgpu::DeviceType::DiscreteGpu => 1_u8,
-                        egui_wgpu::wgpu::DeviceType::VirtualGpu => 2_u8,
-                        egui_wgpu::wgpu::DeviceType::Cpu => 3_u8,
-                        egui_wgpu::wgpu::DeviceType::Other => 4_u8,
-                    };
-                    (is_software, backend_rank, device_rank)
-                })
-                .cloned()
-                .ok_or_else(|| "No compatible wgpu adapter found for surface".to_string())
-        }));
+static SHARED_WGPU: Mutex<Option<CachedWgpuContext>> = Mutex::new(None);
+static WGPU_INIT_LOCK: Mutex<()> = Mutex::new(());
+static WGPU_PREWARM_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn should_use_cached_wgpu() -> bool {
+    // OpenGL/WGL contexts are thread-local; fall back to CreateNew only if GL is explicitly forced.
+    !std::env::var("WGPU_BACKEND")
+        .ok()
+        .is_some_and(|b| b.eq_ignore_ascii_case("gl"))
+}
+
+fn prewarm_shared_wgpu_async() {
+    if !should_use_cached_wgpu() {
+        return;
+    }
+    if WGPU_PREWARM_STARTED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("frameline-wgpu-prewarm".to_string())
+        .spawn(|| {
+            let _ = get_or_init_shared_wgpu();
+        });
+}
+
+fn block_on_future<F: std::future::Future>(fut: F) -> F::Output {
+    use std::pin::pin;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct ThreadWaker(std::thread::Thread);
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
     }
 
-    setup.device_descriptor = Arc::new(|adapter| {
-        let base_limits = if adapter.get_info().backend == egui_wgpu::wgpu::Backend::Gl {
-            egui_wgpu::wgpu::Limits::downlevel_webgl2_defaults()
-        } else {
-            egui_wgpu::wgpu::Limits::default()
-        };
-        egui_wgpu::wgpu::DeviceDescriptor {
-            label: Some("frameline wgpu device"),
+    let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = pin!(fut);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => return out,
+            Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
+fn get_or_init_shared_wgpu() -> Option<egui_wgpu::WgpuSetupExisting> {
+    if !should_use_cached_wgpu() {
+        return None;
+    }
+
+    {
+        let guard = SHARED_WGPU.lock();
+        if let Some(ctx) = guard.as_ref() {
+            return Some(egui_wgpu::WgpuSetupExisting {
+                instance: ctx.instance.clone(),
+                adapter: ctx.adapter.clone(),
+                device: ctx.device.clone(),
+                queue: ctx.queue.clone(),
+            });
+        }
+    }
+
+    let _init_guard = WGPU_INIT_LOCK.lock();
+    {
+        let guard = SHARED_WGPU.lock();
+        if let Some(ctx) = guard.as_ref() {
+            return Some(egui_wgpu::WgpuSetupExisting {
+                instance: ctx.instance.clone(),
+                adapter: ctx.adapter.clone(),
+                device: ctx.device.clone(),
+                queue: ctx.queue.clone(),
+            });
+        }
+    }
+
+    let wgpu_backends = shared_wgpu_backends();
+
+    let mut desc = egui_wgpu::wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu_backends;
+    let instance = egui_wgpu::wgpu::Instance::new(desc);
+
+    let power_preference = egui_wgpu::wgpu::PowerPreference::from_env()
+        .unwrap_or(egui_wgpu::wgpu::PowerPreference::LowPower);
+
+    let adapter = block_on_future(instance.request_adapter(
+        &egui_wgpu::wgpu::RequestAdapterOptions {
+            power_preference,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        },
+    ))
+    .ok()?;
+
+    let base_limits = if adapter.get_info().backend == egui_wgpu::wgpu::Backend::Gl {
+        egui_wgpu::wgpu::Limits::downlevel_webgl2_defaults()
+    } else {
+        egui_wgpu::wgpu::Limits::default()
+    };
+
+    let (device, queue) =
+        block_on_future(adapter.request_device(&egui_wgpu::wgpu::DeviceDescriptor {
+            label: Some("frameline shared wgpu device"),
             required_limits: egui_wgpu::wgpu::Limits {
                 max_texture_dimension_2d: 4096,
                 ..base_limits
@@ -591,22 +677,80 @@ fn build_graphics_config() -> nice_plug_egui::GraphicsConfig {
                 suballocated_device_memory_block_size: (4 * 1024 * 1024)..(16 * 1024 * 1024),
             },
             ..Default::default()
-        }
+        }))
+        .ok()?;
+
+    let mut guard = SHARED_WGPU.lock();
+    let ctx = guard.get_or_insert(CachedWgpuContext {
+        instance,
+        adapter,
+        device,
+        queue,
     });
+    Some(egui_wgpu::WgpuSetupExisting {
+        instance: ctx.instance.clone(),
+        adapter: ctx.adapter.clone(),
+        device: ctx.device.clone(),
+        queue: ctx.queue.clone(),
+    })
+}
+
+fn shared_wgpu_backends() -> egui_wgpu::wgpu::Backends {
+    egui_wgpu::wgpu::Backends::from_env().unwrap_or({
+        #[cfg(target_os = "windows")]
+        {
+            // Use DX12 exclusively for the cached Windows device. In wgpu-core, combining
+            // `DX12 | VULKAN` probes Vulkan first, which can trigger an unhandled 0xc0000005
+            // access violation inside switchable-graphics Vulkan ICDs (e.g., `igvk64.dll`)
+            // during `request_device`, and avoids slow WGL dummy-window probing on OpenGL.
+            egui_wgpu::wgpu::Backends::DX12
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            egui_wgpu::wgpu::Backends::PRIMARY
+        }
+    })
+}
+
+fn fallback_create_new_backends() -> egui_wgpu::wgpu::Backends {
+    egui_wgpu::wgpu::Backends::from_env().unwrap_or({
+        #[cfg(target_os = "windows")]
+        {
+            // Keep Vulkan disabled in automatic Windows fallback as well; fall back to
+            // DX12 | GL only when the cached DX12 setup is unavailable or GL is forced.
+            egui_wgpu::wgpu::Backends::DX12 | egui_wgpu::wgpu::Backends::GL
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            egui_wgpu::wgpu::Backends::PRIMARY
+        }
+    })
+}
+
+fn build_graphics_config() -> nice_plug_egui::GraphicsConfig {
+    let wgpu_setup = if let Some(existing) = get_or_init_shared_wgpu() {
+        egui_wgpu::WgpuSetup::Existing(existing)
+    } else {
+        let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+        setup.instance_descriptor.backends = fallback_create_new_backends();
+        setup.power_preference = egui_wgpu::wgpu::PowerPreference::from_env()
+            .unwrap_or(egui_wgpu::wgpu::PowerPreference::LowPower);
+        egui_wgpu::WgpuSetup::CreateNew(setup)
+    };
 
     let wgpu_options = egui_wgpu::WgpuConfiguration {
         surface: egui_wgpu::SurfaceConfig {
-            present_mode: egui_wgpu::wgpu::PresentMode::AutoNoVsync,
-            desired_maximum_frame_latency: Some(2),
+            present_mode: egui_wgpu::wgpu::PresentMode::Mailbox,
+            desired_maximum_frame_latency: Some(1),
         },
-        wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(setup),
+        wgpu_setup,
         ..Default::default()
     };
 
-    // Non-zero MSAA ensures `egui-baseview 0.9.0` creates `msaa_texture_view` once
-    // instead of reconfiguring the surface swapchain on every single frame.
+    // egui already applies anti-aliasing via feathered tessellation; msaa_samples: 1 avoids
+    // reallocating a 4x MSAA render target on every live resize step.
     let renderer_options = egui_wgpu::RendererOptions {
-        msaa_samples: 4,
+        msaa_samples: 1,
         ..Default::default()
     };
 
@@ -619,3 +763,37 @@ fn build_graphics_config() -> nice_plug_egui::GraphicsConfig {
 
 nice_export_clap!(VideoPlayerPlugin);
 nice_export_vst3!(VideoPlayerPlugin);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_state_preserves_frame_rx_across_reopen_and_tracks_status_gen() {
+        let (shared, _cmd_rx) = SharedPluginState::new();
+        assert_eq!(shared.media_status_gen(), 0);
+        shared.ensure_media_engine_started();
+        let rx = shared
+            .take_pending_frame_rx()
+            .expect("initial FrameReceiver available");
+        assert!(shared.take_pending_frame_rx().is_none());
+        shared.return_frame_rx(rx);
+        assert!(
+            shared.take_pending_frame_rx().is_some(),
+            "returned FrameReceiver must be restored for reopened editor"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_default_wgpu_backends_exclude_vulkan() {
+        if std::env::var_os("WGPU_BACKEND").is_none() {
+            let shared = shared_wgpu_backends();
+            assert_eq!(shared, egui_wgpu::wgpu::Backends::DX12);
+            let fallback = fallback_create_new_backends();
+            assert!(!fallback.contains(egui_wgpu::wgpu::Backends::VULKAN));
+            assert!(fallback.contains(egui_wgpu::wgpu::Backends::DX12));
+            assert!(fallback.contains(egui_wgpu::wgpu::Backends::GL));
+        }
+    }
+}

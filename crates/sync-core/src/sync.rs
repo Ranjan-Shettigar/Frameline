@@ -4,7 +4,8 @@ use crate::units::{LoopRange, SamplePos, SampleRate, Seconds, TimelineEpoch};
 
 const DEFAULT_HARD_SEEK_THRESHOLD_SEC: f64 = 0.120;
 const DEFAULT_SCRUB_SEEK_THRESHOLD_SEC: f64 = 0.015;
-const BACKWARD_DISCONTINUITY_EPSILON_SEC: f64 = 1e-4;
+// Ignore minor DAW PPQ/buffer rounding jitter (<15 ms); real backward jumps & loop wraps still seek.
+const BACKWARD_DISCONTINUITY_EPSILON_SEC: f64 = 0.015;
 const MIN_FREE_PLAY_TRIM_SPAN_SEC: f64 = 0.010;
 
 /// Active playback synchronization mode.

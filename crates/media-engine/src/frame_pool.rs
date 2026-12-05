@@ -65,6 +65,27 @@ impl FramePublisher {
         self.input.publish();
     }
 
+    /// Swaps a tightly packed RGBA8 buffer directly into the triple buffer's back slot in O(1),
+    /// returning the slot's previous buffer via `rgba` for recycling without copying pixels.
+    pub fn swap_frame(
+        &mut self,
+        width: u32,
+        height: u32,
+        pts_sec: f64,
+        epoch: TimelineEpoch,
+        rgba: &mut Vec<u8>,
+    ) {
+        let slot = self.input.input_buffer_mut();
+        slot.width = width;
+        slot.height = height;
+        slot.pts_sec = pts_sec;
+        slot.epoch = epoch;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        slot.generation = self.next_generation;
+        std::mem::swap(&mut slot.rgba, rgba);
+        self.input.publish();
+    }
+
     /// Publishes an empty frame clearing the viewport (for example, on unload or pre-roll).
     pub fn clear(&mut self, epoch: TimelineEpoch) {
         let slot = self.input.input_buffer_mut();
@@ -169,5 +190,23 @@ mod tests {
         assert_eq!(w % 2, 0);
         assert_eq!(h % 2, 0);
         assert!(w <= 720 && h <= 460);
+    }
+
+    #[test]
+    fn swap_frame_transfers_pixels_zero_copy_and_increments_generation() {
+        let (mut tx, mut rx) = create_frame_channel();
+        let mut buf = vec![0xAA_u8; 4 * 2 * 4];
+        let src_ptr = buf.as_ptr();
+
+        tx.swap_frame(4, 2, 1.25, TimelineEpoch::INITIAL, &mut buf);
+        assert!(buf.is_empty());
+
+        let frame = rx.poll_latest().expect("published swapped frame");
+        assert_eq!(frame.width, 4);
+        assert_eq!(frame.height, 2);
+        assert!((frame.pts_sec - 1.25).abs() < 1e-12);
+        assert_eq!(frame.generation, 1);
+        assert_eq!(frame.rgba.as_ptr(), src_ptr);
+        assert!(frame.rgba.iter().all(|&b| b == 0xAA));
     }
 }

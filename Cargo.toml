@@ -45,3 +45,6 @@ all = { level = "warn", priority = -1 }
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+[patch.crates-io]
+egui-baseview = { path = "patches/egui-baseview" }
