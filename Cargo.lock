@@ -3411,8 +3411,10 @@ version = "0.1.0"
 name = "video-player-vst3"
 version = "0.1.0"
 dependencies = [
+ "cpal",
  "crossbeam-channel",
  "egui",
+ "egui-wgpu",
  "nice-plug",
  "nice-plug-egui",
  "parking_lot",

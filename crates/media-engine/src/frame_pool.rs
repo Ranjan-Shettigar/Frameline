@@ -56,6 +56,10 @@ impl FramePublisher {
         slot.epoch = epoch;
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
         slot.generation = self.next_generation;
+        if slot.rgba.capacity() > byte_len.saturating_mul(2) {
+            slot.rgba.clear();
+            slot.rgba.shrink_to(byte_len);
+        }
         slot.rgba.resize(byte_len, 0);
         fill(&mut slot.rgba[..byte_len]);
         self.input.publish();
@@ -70,8 +74,14 @@ impl FramePublisher {
         slot.epoch = epoch;
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
         slot.generation = self.next_generation;
-        slot.rgba.clear();
+        slot.rgba = Vec::new();
         self.input.publish();
+    }
+
+    /// Clears and releases backing buffers across the triple-buffer slots immediately.
+    pub fn clear_and_release(&mut self, epoch: TimelineEpoch) {
+        self.clear(epoch);
+        self.clear(epoch);
     }
 }
 

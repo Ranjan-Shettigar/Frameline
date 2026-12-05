@@ -388,4 +388,106 @@ mod tests {
             other => panic!("expected fresh Seek after media load, got {other:?}"),
         }
     }
+
+    #[test]
+    fn free_play_stop_rewinds_and_pauses() {
+        let mut ctrl = SyncController::default();
+        let dur = Seconds::new(5.0).unwrap();
+        ctrl.notify_media_loaded(Some(dur));
+        ctrl.set_mode(PlaybackMode::FreePlay, None);
+
+        ctrl.apply_free_play_command(FreePlayCommand::Seek(Seconds::new(2.25).unwrap()));
+        let e_play = match ctrl.apply_free_play_command(FreePlayCommand::SetPlaying(true)) {
+            SyncAction::Seek {
+                epoch, play_after, ..
+            } => {
+                assert!(play_after);
+                epoch
+            }
+            other => panic!("expected play Seek, got {other:?}"),
+        };
+
+        assert!(ctrl.is_free_play_playing());
+        match ctrl.apply_free_play_command(FreePlayCommand::Stop) {
+            SyncAction::Seek {
+                target,
+                epoch,
+                play_after,
+            } => {
+                assert_eq!(target, Seconds::ZERO);
+                assert!(epoch > e_play);
+                assert!(!play_after);
+                assert!(!ctrl.is_free_play_playing());
+                assert_eq!(ctrl.free_play_position(), Seconds::ZERO);
+            }
+            other => panic!("expected rewind Seek on Stop, got {other:?}"),
+        }
+
+        match ctrl.update_block(snap(false, Some(0)), 240) {
+            SyncAction::Paused { position, .. } => {
+                assert_eq!(position, Seconds::ZERO);
+            }
+            other => panic!("expected Paused at 0.0 after Stop, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn free_play_loop_wraps_seamlessly_at_eof() {
+        let mut ctrl = SyncController::default();
+        let dur = Seconds::new(1.0).unwrap();
+        ctrl.notify_media_loaded(Some(dur));
+        ctrl.set_mode(PlaybackMode::FreePlay, None);
+        ctrl.set_free_play_loop(true);
+        assert!(ctrl.is_free_play_looping());
+
+        ctrl.apply_free_play_command(FreePlayCommand::Seek(Seconds::new(0.99).unwrap()));
+        let e_play = match ctrl.apply_free_play_command(FreePlayCommand::SetPlaying(true)) {
+            SyncAction::Seek { epoch, .. } => epoch,
+            other => panic!("expected play Seek, got {other:?}"),
+        };
+
+        // First 240 frames (5 ms) continues at 0.99 -> 0.995 s.
+        assert!(matches!(
+            ctrl.update_block(snap(false, Some(0)), 240),
+            SyncAction::ContinuePlaying { .. }
+        ));
+
+        // Next 240 frames hits 1.0 s EOF -> wraps seamlessly back to 0.0 and keeps playing.
+        let e_wrap = match ctrl.update_block(snap(false, Some(0)), 240) {
+            SyncAction::Seek {
+                target,
+                epoch,
+                play_after,
+            } => {
+                assert_eq!(target, Seconds::ZERO);
+                assert!(epoch > e_play);
+                assert!(play_after);
+                assert!(ctrl.is_free_play_playing());
+                assert_eq!(ctrl.free_play_position(), Seconds::ZERO);
+                epoch
+            }
+            other => panic!("expected loop wrap Seek at EOF, got {other:?}"),
+        };
+
+        // Following block advances from 0.0 on the new epoch.
+        match ctrl.update_block(snap(false, Some(0)), 240) {
+            SyncAction::ContinuePlaying { target, epoch, .. } => {
+                assert_eq!(target, Seconds::ZERO);
+                assert_eq!(epoch, e_wrap);
+            }
+            other => panic!("expected ContinuePlaying from 0.0 after wrap, got {other:?}"),
+        }
+
+        // Disabling loop restores pause-at-EOF behavior.
+        ctrl.set_free_play_loop(false);
+        assert!(!ctrl.is_free_play_looping());
+        ctrl.apply_free_play_command(FreePlayCommand::Seek(Seconds::new(0.995).unwrap()));
+        match ctrl.update_block(snap(false, Some(0)), 240) {
+            SyncAction::Paused { position, .. } => {
+                assert_eq!(position, dur);
+                assert!(!ctrl.is_free_play_playing());
+            }
+            other => panic!("expected Paused at EOF with loop disabled, got {other:?}"),
+        }
+    }
 }

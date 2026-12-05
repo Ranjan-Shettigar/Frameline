@@ -15,9 +15,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use video_player_sync::{SampleRate, Seconds, SyncAction, TimelineEpoch};
 
-const AUDIO_RING_CAPACITY_FRAMES: usize = 96_000;
-const TARGET_AUDIO_BUFFER_FRAMES: usize = 7_200; // ~150 ms at 48 kHz
-const MAX_QUEUED_VIDEO_FRAMES: usize = 12;
+const AUDIO_RING_CAPACITY_FRAMES: usize = 16_384;
+const TARGET_AUDIO_BUFFER_FRAMES: usize = 4_800; // ~100 ms at 48 kHz
+const MAX_QUEUED_VIDEO_FRAMES: usize = 4;
 const VIDEO_PRESENT_AHEAD_SEC: f64 = 0.015;
 const COMMAND_CHANNEL_CAPACITY: usize = 32;
 
@@ -156,6 +156,12 @@ impl AtomicPlaybackTarget {
         sanitize_nonneg_sec(f64::from_bits(self.playhead_bits.load(Ordering::Relaxed)))
     }
 
+    /// Returns `true` if the playback target is currently rolling.
+    #[inline]
+    pub fn is_playing(&self) -> bool {
+        self.playing.load(Ordering::Relaxed)
+    }
+
     /// Publishes newly loaded (or unloaded) media duration and increments `media_loaded_gen`.
     pub fn publish_media_loaded(&self, duration: Option<Seconds>) {
         let bits = duration.map_or(f64::NAN, Seconds::as_f64).to_bits();
@@ -260,7 +266,7 @@ impl MediaEngine {
             stop_flag: Arc::clone(&stop_flag),
             repaint_cb,
             host_sample_rate,
-            viewport_hint: (720, 460),
+            viewport_hint: (800, 500),
         };
 
         let handle = thread::Builder::new()
@@ -334,7 +340,7 @@ impl WorkerState {
             decoder: None,
             video_queue: VecDeque::with_capacity(MAX_QUEUED_VIDEO_FRAMES),
             video_recycle: Vec::with_capacity(MAX_QUEUED_VIDEO_FRAMES),
-            audio_staging: VecDeque::with_capacity(16_384),
+            audio_staging: VecDeque::with_capacity(4_096),
             batch_video: Vec::new(),
             batch_audio: Vec::new(),
             last_seek_gen: initial_seek_gen,
@@ -347,6 +353,19 @@ impl WorkerState {
             recycle_buffer(&mut self.video_recycle, frame.rgba);
         }
         self.audio_staging.clear();
+    }
+
+    fn release_memory(&mut self) {
+        self.video_queue.clear();
+        self.video_queue.shrink_to_fit();
+        self.video_recycle.clear();
+        self.video_recycle.shrink_to_fit();
+        self.batch_video.clear();
+        self.batch_video.shrink_to_fit();
+        self.batch_audio.clear();
+        self.batch_audio.shrink_to_fit();
+        self.audio_staging.clear();
+        self.audio_staging.shrink_to_fit();
     }
 }
 
@@ -483,7 +502,9 @@ impl WorkerContext {
                         Err(err) => {
                             let path = Some(dec.metadata().path.clone());
                             state.decoder = None;
-                            state.clear_queues();
+                            state.release_memory();
+                            self.frame_pub
+                                .clear_and_release(self.playback_target.active_epoch());
                             *self.status.write() = MediaStatus::Error {
                                 path,
                                 message: err.to_string(),
@@ -528,9 +549,10 @@ impl WorkerContext {
             }
             MediaCommand::Unload => {
                 state.decoder = None;
-                state.clear_queues();
+                state.release_memory();
                 self.playback_target.publish_media_loaded(None);
-                self.frame_pub.clear(self.playback_target.active_epoch());
+                self.frame_pub
+                    .clear_and_release(self.playback_target.active_epoch());
                 *self.status.write() = MediaStatus::Empty;
                 self.notify_repaint();
             }
@@ -565,7 +587,9 @@ impl WorkerContext {
                     }
                     Err(err) => {
                         state.decoder = None;
-                        self.frame_pub.clear(self.playback_target.active_epoch());
+                        state.release_memory();
+                        self.frame_pub
+                            .clear_and_release(self.playback_target.active_epoch());
                         *self.status.write() = MediaStatus::Error {
                             path: Some(path),
                             message: err.to_string(),

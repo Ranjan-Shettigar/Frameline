@@ -6,18 +6,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use video_player_sync::PlaybackMode;
 
 /// Minimum allowed logical editor width in pixels.
-pub const MIN_EDITOR_WIDTH: f32 = 360.0;
+pub const MIN_EDITOR_WIDTH: f32 = 480.0;
 /// Maximum allowed logical editor width in pixels.
 pub const MAX_EDITOR_WIDTH: f32 = 3840.0;
 /// Minimum allowed logical editor height in pixels.
-pub const MIN_EDITOR_HEIGHT: f32 = 240.0;
+pub const MIN_EDITOR_HEIGHT: f32 = 300.0;
 /// Maximum allowed logical editor height in pixels.
 pub const MAX_EDITOR_HEIGHT: f32 = 2160.0;
 
 /// Default logical editor width when no persisted editor size exists.
-pub const DEFAULT_EDITOR_WIDTH: f32 = 720.0;
+pub const DEFAULT_EDITOR_WIDTH: f32 = 800.0;
 /// Default logical editor height when no persisted editor size exists.
-pub const DEFAULT_EDITOR_HEIGHT: f32 = 460.0;
+pub const DEFAULT_EDITOR_HEIGHT: f32 = 500.0;
 
 /// Sanitizes non-finite or out-of-range persisted editor dimensions into valid bounds.
 pub fn sanitize_editor_size(width: f32, height: f32) -> (f32, f32) {
@@ -189,6 +189,10 @@ pub struct VideoPlayerParams {
     #[id = "video_mute"]
     pub video_mute: BoolParam,
 
+    /// Loops Free-Play playback cleanly at media EOF when `true`.
+    #[id = "free_play_loop"]
+    pub free_play_loop: BoolParam,
+
     /// Last opened video file path persisted across DAW project save/reload.
     #[persist = "video_path"]
     pub video_path: PersistedVideoPath,
@@ -214,6 +218,7 @@ impl Default for VideoPlayerParams {
             .with_unit(" dB")
             .with_value_to_string(formatters::v2s_f32_rounded(1)),
             video_mute: BoolParam::new("Video Mute", false),
+            free_play_loop: BoolParam::new("Free-Play Loop", false),
             video_path: PersistedVideoPath::new(),
             editor_size: PersistedEditorSize::default(),
         }

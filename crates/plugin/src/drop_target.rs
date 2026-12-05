@@ -36,6 +36,23 @@ impl DropTargetGuard {
     }
 }
 
+/// Queries `(parent_client_px, child_client_px)` for an embedded plugin child window.
+///
+/// Returns `None` on non-Windows targets or when the window has no parent (such as standalone).
+pub(crate) fn query_parent_and_child_client_sizes(
+    window_handle: RawWindowHandle,
+) -> Option<((i32, i32), (i32, i32))> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::query_parent_and_child_client_sizes(window_handle)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window_handle;
+        None
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use super::DropCallback;
@@ -46,7 +63,9 @@ mod windows_impl {
     use std::path::PathBuf;
     use std::ptr;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use windows::Win32::Foundation::{E_INVALIDARG, HWND, LPARAM, LRESULT, POINTL, WPARAM};
+    use windows::Win32::Foundation::{
+        DRAGDROP_E_ALREADYREGISTERED, E_INVALIDARG, HWND, LPARAM, LRESULT, POINTL, RECT, WPARAM,
+    };
     use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL};
     use windows::Win32::System::Ole::{
         CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl,
@@ -57,7 +76,9 @@ mod windows_impl {
     use windows::Win32::UI::Shell::{
         DefSubclassProc, DragQueryFileW, HDROP, RemoveWindowSubclass, SetWindowSubclass,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{IsWindow, WM_DESTROY, WM_NCDESTROY};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetParent, IsWindow, WM_DESTROY, WM_NCDESTROY,
+    };
     use windows::core::{Ref, Result as WinResult, implement};
 
     const DROP_REVOKE_SUBCLASS_ID: usize = 0x5650_4452;
@@ -83,6 +104,43 @@ mod windows_impl {
         }
         // SAFETY: Forwards message to the previous window subclass / default procedure.
         unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+    }
+
+    pub(super) fn query_parent_and_child_client_sizes(
+        window_handle: RawWindowHandle,
+    ) -> Option<((i32, i32), (i32, i32))> {
+        let RawWindowHandle::Win32(win32) = window_handle else {
+            return None;
+        };
+        let hwnd = HWND(win32.hwnd.get() as *mut core::ffi::c_void);
+        // SAFETY: `IsWindow` safely validates whether `hwnd` currently identifies a live window.
+        if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            return None;
+        }
+        // SAFETY: `hwnd` was validated by `IsWindow` above; `GetParent` returns `Err` when unparented.
+        let parent = unsafe { GetParent(hwnd) }.ok()?;
+        // SAFETY: Verify `parent` is a valid live window handle before querying its client rect.
+        if parent.is_invalid() || !unsafe { IsWindow(Some(parent)) }.as_bool() {
+            return None;
+        }
+        let mut parent_rect = RECT::default();
+        let mut child_rect = RECT::default();
+        // SAFETY: Both `parent` and `hwnd` are valid live window handles, and both rect pointers
+        // reference initialized stack storage for `GetClientRect`.
+        unsafe {
+            GetClientRect(parent, &mut parent_rect).ok()?;
+            GetClientRect(hwnd, &mut child_rect).ok()?;
+        }
+        Some((
+            (
+                parent_rect.right.saturating_sub(parent_rect.left),
+                parent_rect.bottom.saturating_sub(parent_rect.top),
+            ),
+            (
+                child_rect.right.saturating_sub(child_rect.left),
+                child_rect.bottom.saturating_sub(child_rect.top),
+            ),
+        ))
     }
 
     pub(super) struct WindowsDropGuard {
@@ -183,7 +241,20 @@ mod windows_impl {
 
         // SAFETY: `hwnd` is a valid Win32 window handle belonging to this thread, and
         // `drop_target` is a valid COM `IDropTarget` implementation.
-        match unsafe { RegisterDragDrop(hwnd, &drop_target) } {
+        let reg_result = match unsafe { RegisterDragDrop(hwnd, &drop_target) } {
+            Ok(()) => Ok(()),
+            Err(err) if err.code() == DRAGDROP_E_ALREADYREGISTERED => {
+                // `baseview 0.4.2` registers an unused `IDropTarget` before `NiceEguiApp::build`;
+                // revoke it cleanly and install our handler.
+                // SAFETY: `hwnd` belongs to this UI thread and currently has a registered drop target.
+                let _ = unsafe { RevokeDragDrop(hwnd) };
+                // SAFETY: `hwnd` is valid on this thread and `drop_target` is a valid COM object.
+                unsafe { RegisterDragDrop(hwnd, &drop_target) }
+            }
+            Err(err) => Err(err),
+        };
+
+        match reg_result {
             Ok(()) => {
                 // SAFETY: `hwnd` belongs to the current UI thread; `drop_revoke_subclass_proc`
                 // revokes `RegisterDragDrop` cleanly on `WM_DESTROY`/`WM_NCDESTROY`.

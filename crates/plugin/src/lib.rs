@@ -12,7 +12,7 @@ use nice_plug_egui::baseview::dpi::LogicalSize;
 use nice_plug_egui::{
     EguiEditor, EguiEditorState, EguiNiceSettings, RepaintNotifier, create_egui_editor,
 };
-use params::{PlaybackModeParam, VideoPlayerParams};
+use params::{MIN_EDITOR_HEIGHT, MIN_EDITOR_WIDTH, PlaybackModeParam, VideoPlayerParams};
 use parking_lot::Mutex;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -253,7 +253,7 @@ impl Plugin for VideoPlayerPlugin {
         let egui_state = EguiEditorState::from_size(LogicalSize { width, height }, 1.0);
         let settings = EguiNiceSettings {
             title: "Video Player".to_string(),
-            graphics: Default::default(),
+            graphics: build_graphics_config(),
             resize_hint: ResizeHint {
                 can_resize: true,
                 can_resize_horizontally: true,
@@ -263,8 +263,8 @@ impl Plugin for VideoPlayerPlugin {
                 aspect_ratio_height: 9,
                 size_constraints: nice_plug::editor::SizeConstraints::Logical {
                     min_size: Some(LogicalSize {
-                        width: 360.0,
-                        height: 240.0,
+                        width: MIN_EDITOR_WIDTH,
+                        height: MIN_EDITOR_HEIGHT,
                     }),
                     max_size: None,
                 },
@@ -360,6 +360,9 @@ impl Plugin for VideoPlayerPlugin {
             self.shared.playback_target.publish_action(mode_action);
         }
 
+        self.sync
+            .set_free_play_loop(self.shared.params.free_play_loop.value());
+
         let action = self.sync.update_block(snapshot, buffer.samples() as u32);
         self.shared.playback_target.publish_action(action);
 
@@ -437,6 +440,86 @@ fn build_transport_snapshot(transport: &Transport, sample_rate: SampleRate) -> T
 /// Exposes [`PlaybackModeParam`] conversion cleanly for parameter testing.
 pub fn mode_param_roundtrip(mode: PlaybackMode) -> PlaybackMode {
     PlaybackModeParam::from(mode).into()
+}
+
+fn build_graphics_config() -> nice_plug_egui::GraphicsConfig {
+    let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    setup.power_preference = egui_wgpu::wgpu::PowerPreference::from_env()
+        .unwrap_or(egui_wgpu::wgpu::PowerPreference::LowPower);
+
+    #[cfg(target_os = "windows")]
+    if std::env::var_os("WGPU_BACKEND").is_none() && std::env::var_os("WGPU_POWER_PREF").is_none() {
+        setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
+            adapters
+                .iter()
+                .filter(|adapter| surface.is_none_or(|s| adapter.is_surface_supported(s)))
+                .min_by_key(|adapter| {
+                    let info = adapter.get_info();
+                    let is_software = match info.device_type {
+                        egui_wgpu::wgpu::DeviceType::IntegratedGpu
+                        | egui_wgpu::wgpu::DeviceType::DiscreteGpu => 0_u8,
+                        _ => 1_u8,
+                    };
+                    let backend_rank = match info.backend {
+                        egui_wgpu::wgpu::Backend::Dx12 => 0_u8,
+                        egui_wgpu::wgpu::Backend::Vulkan => 1_u8,
+                        egui_wgpu::wgpu::Backend::Gl => 2_u8,
+                        _ => 3_u8,
+                    };
+                    let device_rank = match info.device_type {
+                        egui_wgpu::wgpu::DeviceType::IntegratedGpu => 0_u8,
+                        egui_wgpu::wgpu::DeviceType::DiscreteGpu => 1_u8,
+                        egui_wgpu::wgpu::DeviceType::VirtualGpu => 2_u8,
+                        egui_wgpu::wgpu::DeviceType::Cpu => 3_u8,
+                        egui_wgpu::wgpu::DeviceType::Other => 4_u8,
+                    };
+                    (is_software, backend_rank, device_rank)
+                })
+                .cloned()
+                .ok_or_else(|| "No compatible wgpu adapter found for surface".to_string())
+        }));
+    }
+
+    setup.device_descriptor = Arc::new(|adapter| {
+        let base_limits = if adapter.get_info().backend == egui_wgpu::wgpu::Backend::Gl {
+            egui_wgpu::wgpu::Limits::downlevel_webgl2_defaults()
+        } else {
+            egui_wgpu::wgpu::Limits::default()
+        };
+        egui_wgpu::wgpu::DeviceDescriptor {
+            label: Some("video-player wgpu device"),
+            required_limits: egui_wgpu::wgpu::Limits {
+                max_texture_dimension_2d: 4096,
+                ..base_limits
+            },
+            memory_hints: egui_wgpu::wgpu::MemoryHints::Manual {
+                suballocated_device_memory_block_size: (4 * 1024 * 1024)..(16 * 1024 * 1024),
+            },
+            ..Default::default()
+        }
+    });
+
+    let wgpu_options = egui_wgpu::WgpuConfiguration {
+        surface: egui_wgpu::SurfaceConfig {
+            present_mode: egui_wgpu::wgpu::PresentMode::AutoNoVsync,
+            desired_maximum_frame_latency: Some(1),
+        },
+        wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(setup),
+        ..Default::default()
+    };
+
+    // Non-zero MSAA ensures `egui-baseview 0.9.0` creates `msaa_texture_view` once
+    // instead of reconfiguring the surface swapchain on every single frame.
+    let renderer_options = egui_wgpu::RendererOptions {
+        msaa_samples: 4,
+        ..Default::default()
+    };
+
+    nice_plug_egui::GraphicsConfig {
+        wgpu_options,
+        renderer_options,
+        ..Default::default()
+    }
 }
 
 nice_export_clap!(VideoPlayerPlugin);

@@ -48,6 +48,8 @@ impl TransportSnapshot {
 pub enum FreePlayCommand {
     /// Start or pause Free-Play playback.
     SetPlaying(bool),
+    /// Pause Free-Play playback and rewind the playhead to `0.0` seconds.
+    Stop,
     /// Seek Free-Play playback to a specific media timestamp.
     Seek(Seconds),
 }
@@ -155,6 +157,7 @@ pub struct SyncController {
 
     // Free-Play tracking
     free_play_playing: bool,
+    free_play_loop: bool,
     free_play_pos: Seconds,
     free_play_needs_seek: bool,
 }
@@ -174,6 +177,7 @@ impl SyncController {
             last_paused_seek_pos: None,
             last_known_daw_pos: None,
             free_play_playing: false,
+            free_play_loop: false,
             free_play_pos: Seconds::ZERO,
             free_play_needs_seek: false,
         }
@@ -201,6 +205,18 @@ impl SyncController {
     #[inline]
     pub const fn is_free_play_playing(&self) -> bool {
         self.free_play_playing
+    }
+
+    /// Returns `true` if Free-Play automatically loops back to `0.0` at media EOF.
+    #[inline]
+    pub const fn is_free_play_looping(&self) -> bool {
+        self.free_play_loop
+    }
+
+    /// Enables or disables automatic Free-Play looping at media EOF (RT-safe).
+    #[inline]
+    pub fn set_free_play_loop(&mut self, enabled: bool) {
+        self.free_play_loop = enabled;
     }
 
     /// Returns the current Free-Play playhead position.
@@ -308,6 +324,21 @@ impl SyncController {
                     target: self.free_play_pos,
                     epoch: self.epoch,
                     play_after: self.free_play_playing,
+                }
+            }
+            FreePlayCommand::Stop => {
+                self.free_play_playing = false;
+                self.free_play_pos = Seconds::ZERO;
+                if self.mode == PlaybackMode::FreePlay {
+                    self.epoch = self.epoch.next();
+                    self.free_play_needs_seek = false;
+                } else {
+                    self.free_play_needs_seek = true;
+                }
+                SyncAction::Seek {
+                    target: Seconds::ZERO,
+                    epoch: self.epoch,
+                    play_after: false,
                 }
             }
         }
@@ -428,6 +459,16 @@ impl SyncController {
         if let Some(dur) = self.media_duration {
             let next = cur.saturating_add(block_dt);
             if cur >= dur || next >= dur {
+                if self.free_play_loop && dur > Seconds::ZERO {
+                    self.free_play_pos = Seconds::ZERO;
+                    self.free_play_needs_seek = false;
+                    self.epoch = self.epoch.next();
+                    return SyncAction::Seek {
+                        target: Seconds::ZERO,
+                        epoch: self.epoch,
+                        play_after: true,
+                    };
+                }
                 self.free_play_playing = false;
                 self.free_play_pos = dur;
                 self.free_play_needs_seek = false;

@@ -11,9 +11,9 @@ use ffmpeg_next::{ChannelLayout, Packet, Rational, codec, decoder, ffi, format, 
 use std::path::{Path, PathBuf};
 use video_player_sync::{SampleRate, Seconds, TimelineEpoch};
 
-const RECYCLABLE_BUFFER_POOL_LIMIT: usize = 16;
+const RECYCLABLE_BUFFER_POOL_LIMIT: usize = 2;
 const SCALER_HYSTERESIS_PX: i32 = 4;
-const PACKETS_PER_BATCH: usize = 8;
+const PACKETS_PER_BATCH: usize = 4;
 
 /// Static metadata extracted when opening a media container.
 #[derive(Debug, Clone, PartialEq)]
@@ -147,6 +147,9 @@ impl MediaDecoder {
                 }
             })?;
         video_ctx.set_time_base(video_time_base);
+        let mut video_threading = codec::threading::Config::count(2);
+        video_threading.kind = codec::threading::Type::Frame;
+        video_ctx.set_threading(video_threading);
         let mut video_decoder = video_ctx.decoder().video().map_err(|source| {
             MediaError::UnsupportedOrCorruptStream {
                 context: "video decoder",
@@ -175,6 +178,7 @@ impl MediaDecoder {
                     source,
                 })?;
             audio_ctx.set_time_base(audio_time_base);
+            audio_ctx.set_threading(codec::threading::Config::count(1));
             let mut audio_decoder = audio_ctx.decoder().audio().map_err(|source| {
                 MediaError::UnsupportedOrCorruptStream {
                     context: "audio decoder",
@@ -579,6 +583,10 @@ impl MediaDecoder {
         let src_data = self.rgba_scratch.data(0);
 
         let mut rgba = video_recycle.pop().unwrap_or_default();
+        if rgba.capacity() > total_bytes.saturating_mul(2) {
+            rgba.clear();
+            rgba.shrink_to(total_bytes);
+        }
         rgba.resize(total_bytes, 0);
 
         for y in 0..(dst_h as usize) {
