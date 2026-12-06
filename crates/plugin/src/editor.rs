@@ -9,15 +9,15 @@ use crate::params::{
 };
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Image, Key as EguiKey, Label, Mesh, Rect,
-    RichText, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2, epaint::PathShape,
-    load::SizedTexture, pos2,
+    RichText, Sense, Shape, Stroke, Ui, UiBuilder, Vec2, epaint::PathShape, load::SizedTexture,
+    pos2,
 };
 use nice_plug::context::gui::GuiContext;
 use nice_plug::prelude::*;
 use nice_plug_egui::baseview::{HandlerError, WindowSize};
 use nice_plug_egui::{Frame, Key as BaseviewKey, KeyCapture, NiceEguiApp};
 use raw_window_handle::HasWindowHandle;
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -318,16 +318,6 @@ impl ControlMetrics {
     #[inline]
     fn pill_h(&self) -> f32 {
         self.btn + self.pill_pad * 2.0
-    }
-
-    #[inline]
-    fn pill_radius(&self) -> CornerRadius {
-        CornerRadius::same((self.pill_h() * 0.5).ceil() as u8)
-    }
-
-    #[inline]
-    fn btn_circle_radius(&self) -> CornerRadius {
-        CornerRadius::same((self.btn * 0.5).ceil() as u8)
     }
 
     #[inline]
@@ -1041,8 +1031,6 @@ impl VideoPlayerApp {
         let row1_y = seek_y - metrics.row_gap_y - pill_h;
 
         let btn = metrics.btn;
-        let pill_r = metrics.pill_radius();
-        let btn_r = metrics.btn_circle_radius();
         let pad = metrics.pill_pad;
         let bgap = metrics.pill_btn_gap;
         let sep_w = 1.0 + metrics.sep_margin * 2.0;
@@ -1052,7 +1040,7 @@ impl VideoPlayerApp {
         let open_pill_w = pad * 2.0 + btn;
         let open_pill_rect =
             Rect::from_min_size(pos2(inner_left, row1_y), Vec2::new(open_pill_w, pill_h));
-        paint_glass_pill(ui, open_pill_rect, pill_r, alpha);
+        paint_glass_pill(ui, open_pill_rect, alpha);
 
         let open_rect = Rect::from_min_size(
             pos2(open_pill_rect.left() + pad, row1_y + pad),
@@ -1079,9 +1067,9 @@ impl VideoPlayerApp {
             egui::emath::easing::cubic_out,
         );
         if open_hover_t > 0.01 {
-            ui.painter().rect_filled(
-                open_rect,
-                btn_r,
+            ui.painter().circle_filled(
+                open_rect.center(),
+                open_rect.width() * 0.5,
                 with_alpha(GLASS_BTN_HOVER, alpha * open_hover_t),
             );
         }
@@ -1105,7 +1093,7 @@ impl VideoPlayerApp {
             pos2(inner_right - right_pill_w, row1_y),
             Vec2::new(right_pill_w, pill_h),
         );
-        paint_glass_pill(ui, right_pill_rect, pill_r, alpha);
+        paint_glass_pill(ui, right_pill_rect, alpha);
 
         let mute_rect = Rect::from_min_size(
             pos2(right_pill_rect.left() + pad, row1_y + pad),
@@ -1133,9 +1121,9 @@ impl VideoPlayerApp {
             egui::emath::easing::cubic_out,
         );
         if mute_hover_t > 0.01 {
-            ui.painter().rect_filled(
-                mute_rect,
-                btn_r,
+            ui.painter().circle_filled(
+                mute_rect.center(),
+                mute_rect.width() * 0.5,
                 with_alpha(GLASS_BTN_HOVER, alpha * mute_hover_t),
             );
         }
@@ -1183,7 +1171,7 @@ impl VideoPlayerApp {
             pos2(center_pill_left, row3_y),
             Vec2::new(center_pill_w, pill_h),
         );
-        paint_glass_pill(ui, center_pill_rect, pill_r, alpha);
+        paint_glass_pill(ui, center_pill_rect, alpha);
 
         let mut x = center_pill_rect.left() + pad;
         let btn_y = center_pill_rect.top() + pad;
@@ -1220,9 +1208,9 @@ impl VideoPlayerApp {
             egui::emath::easing::cubic_out,
         );
         if play_hover_t > 0.01 {
-            ui.painter().rect_filled(
-                play_rect,
-                btn_r,
+            ui.painter().circle_filled(
+                play_rect.center(),
+                play_rect.width() * 0.5,
                 with_alpha(GLASS_BTN_HOVER, alpha * play_hover_t),
             );
         }
@@ -1282,9 +1270,9 @@ impl VideoPlayerApp {
             egui::emath::easing::cubic_out,
         );
         if stop_hover_t > 0.01 {
-            ui.painter().rect_filled(
-                stop_rect,
-                btn_r,
+            ui.painter().circle_filled(
+                stop_rect.center(),
+                stop_rect.width() * 0.5,
                 with_alpha(GLASS_BTN_HOVER, alpha * stop_hover_t),
             );
         }
@@ -1367,9 +1355,9 @@ impl VideoPlayerApp {
             egui::emath::easing::cubic_out,
         );
         if fp_hover_t > 0.01 {
-            ui.painter().rect_filled(
-                fp_rect,
-                btn_r,
+            ui.painter().circle_filled(
+                fp_rect.center(),
+                fp_rect.width() * 0.5,
                 with_alpha(GLASS_BTN_HOVER, alpha * fp_hover_t),
             );
         }
@@ -1434,9 +1422,9 @@ impl VideoPlayerApp {
             egui::emath::easing::cubic_out,
         );
         if loop_hover_t > 0.01 {
-            ui.painter().rect_filled(
-                loop_rect,
-                btn_r,
+            ui.painter().circle_filled(
+                loop_rect.center(),
+                loop_rect.width() * 0.5,
                 with_alpha(GLASS_BTN_HOVER, alpha * loop_hover_t),
             );
         }
@@ -2116,9 +2104,9 @@ impl VideoPlayerApp {
             egui::emath::easing::cubic_out,
         );
         if knob_hover_t > 0.01 {
-            ui.painter().rect_filled(
-                rect,
-                metrics.btn_circle_radius(),
+            ui.painter().circle_filled(
+                rect.center(),
+                rect.width() * 0.5,
                 with_alpha(GLASS_BTN_HOVER, alpha * knob_hover_t),
             );
         }
@@ -2454,20 +2442,72 @@ fn step_zone_overlay(
     }
 }
 
-fn paint_glass_pill(ui: &Ui, rect: Rect, radius: CornerRadius, alpha: f32) {
+fn stadium_points(rect: Rect, segments_per_cap: usize) -> Vec<egui::Pos2> {
+    let segs = segments_per_cap.max(2);
+    let r = (rect.height() * 0.5).min(rect.width() * 0.5);
+    let left_cx = rect.left() + r;
+    let right_cx = rect.right() - r;
+    let cy = rect.center().y;
+    let has_straight_span = right_cx > left_cx + 1e-3;
+
+    let mut pts = Vec::with_capacity((segs + 1) * 2);
+    for i in 0..=segs {
+        let a = -FRAC_PI_2 + PI * (i as f32 / segs as f32);
+        pts.push(pos2(right_cx + r * a.cos(), cy + r * a.sin()));
+    }
+    let left_range = if has_straight_span {
+        0..=segs
+    } else {
+        1..=segs - 1
+    };
+    for i in left_range {
+        let a = FRAC_PI_2 + PI * (i as f32 / segs as f32);
+        pts.push(pos2(left_cx + r * a.cos(), cy + r * a.sin()));
+    }
+    pts
+}
+
+fn paint_glass_pill(ui: &Ui, rect: Rect, alpha: f32) {
     let painter = ui.painter();
+    if (rect.width() - rect.height()).abs() <= 1.0 {
+        let center = rect.center();
+        let r = rect.width().min(rect.height()) * 0.5;
+        painter.circle_filled(
+            center + Vec2::new(0.0, 2.5),
+            r,
+            with_alpha(GLASS_SHADOW, alpha),
+        );
+        painter.circle_filled(center, r, with_alpha(GLASS_FILL, alpha));
+        painter.circle_stroke(
+            center,
+            (r - 0.5).max(1.0),
+            Stroke::new(1.0, with_alpha(GLASS_BORDER, alpha)),
+        );
+        return;
+    }
+
+    const CAP_SEGMENTS: usize = 20;
     let shadow_rect = rect.translate(Vec2::new(0.0, 2.5));
-    painter.rect_filled(shadow_rect, radius, with_alpha(GLASS_SHADOW, alpha));
-    painter.rect_filled(rect, radius, with_alpha(GLASS_FILL, alpha));
-    painter.rect_stroke(
-        rect,
-        radius,
-        Stroke::new(1.0, with_alpha(GLASS_BORDER, alpha)),
-        StrokeKind::Inside,
-    );
-    let r = f32::from(radius.nw);
-    let hi_left = rect.left() + r.min(rect.width() * 0.4);
-    let hi_right = rect.right() - r.min(rect.width() * 0.4);
+    painter.add(Shape::convex_polygon(
+        stadium_points(shadow_rect, CAP_SEGMENTS),
+        with_alpha(GLASS_SHADOW, alpha),
+        Stroke::NONE,
+    ));
+    painter.add(Shape::convex_polygon(
+        stadium_points(rect, CAP_SEGMENTS),
+        with_alpha(GLASS_FILL, alpha),
+        Stroke::NONE,
+    ));
+    let border_rect = rect.shrink(0.5);
+    if border_rect.is_positive() {
+        painter.add(Shape::Path(PathShape::closed_line(
+            stadium_points(border_rect, CAP_SEGMENTS),
+            Stroke::new(1.0, with_alpha(GLASS_BORDER, alpha)),
+        )));
+    }
+    let r = rect.height() * 0.5;
+    let hi_left = rect.left() + r;
+    let hi_right = rect.right() - r;
     if hi_right > hi_left {
         painter.line_segment(
             [
@@ -2696,17 +2736,16 @@ fn paint_arc(
 
 fn paint_folder_icon(ui: &Ui, center: egui::Pos2, scale: f32, color: Color32) {
     let s = 0.90 * scale;
-    let closed = vec![
+    let points = vec![
         pos2(center.x - 6.0 * s, center.y + 4.0 * s),
         pos2(center.x - 6.0 * s, center.y - 4.0 * s),
         pos2(center.x - 2.0 * s, center.y - 4.0 * s),
         pos2(center.x, center.y - 2.0 * s),
         pos2(center.x + 6.0 * s, center.y - 2.0 * s),
         pos2(center.x + 6.0 * s, center.y + 4.0 * s),
-        pos2(center.x - 6.0 * s, center.y + 4.0 * s),
     ];
-    ui.painter().add(Shape::Path(PathShape::line(
-        closed,
+    ui.painter().add(Shape::Path(PathShape::closed_line(
+        points,
         Stroke::new((1.4 * scale).max(1.1), color),
     )));
 }
@@ -2845,14 +2884,21 @@ fn paint_mute_icon(ui: &Ui, center: egui::Pos2, scale: f32, muted: bool, alpha: 
         with_alpha(TEXT_PRIMARY, alpha)
     };
     let origin = pos2(center.x - 1.6 * s, center.y);
+    // Keep box + cone strictly convex (no 6-vertex concave polygon) with a tiny overlap to avoid AA seams.
+    ui.painter().rect_filled(
+        Rect::from_min_max(
+            pos2(origin.x - 4.2 * s, origin.y - 1.8 * s),
+            pos2(origin.x - 1.4 * s, origin.y + 1.8 * s),
+        ),
+        CornerRadius::ZERO,
+        speaker_color,
+    );
     ui.painter().add(Shape::convex_polygon(
         vec![
-            pos2(origin.x - 4.2 * s, origin.y - 1.8 * s),
             pos2(origin.x - 1.6 * s, origin.y - 1.8 * s),
             pos2(origin.x + 1.6 * s, origin.y - 4.4 * s),
             pos2(origin.x + 1.6 * s, origin.y + 4.4 * s),
             pos2(origin.x - 1.6 * s, origin.y + 1.8 * s),
-            pos2(origin.x - 4.2 * s, origin.y + 1.8 * s),
         ],
         speaker_color,
         Stroke::NONE,
@@ -3115,5 +3161,29 @@ mod tests {
         assert_eq!(format_time_ms(0.029), "00:00.029");
         assert_eq!(format_time_ms(0.0), "00:00.000");
         assert_eq!(format_time_ms(-1.0), "00:00.000");
+    }
+
+    #[test]
+    fn stadium_points_has_no_degenerate_micro_segments() {
+        let pill_rect = Rect::from_min_size(pos2(10.0, 20.0), Vec2::new(70.0, 33.0));
+        for rect in [pill_rect, pill_rect.shrink(0.5)] {
+            let pts = stadium_points(rect, 20);
+            assert_eq!(pts.len(), 42);
+            for i in 0..pts.len() {
+                let a = pts[i];
+                let b = pts[(i + 1) % pts.len()];
+                assert!(
+                    a.distance(b) >= 1.0,
+                    "degenerate segment {i} ({a:?} -> {b:?}) in {rect:?}"
+                );
+                assert!(
+                    a.x >= rect.left() - 1e-4
+                        && a.x <= rect.right() + 1e-4
+                        && a.y >= rect.top() - 1e-4
+                        && a.y <= rect.bottom() + 1e-4,
+                    "point {a:?} outside {rect:?}"
+                );
+            }
+        }
     }
 }
