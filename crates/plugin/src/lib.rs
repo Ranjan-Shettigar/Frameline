@@ -3,6 +3,7 @@
 pub mod audio;
 pub mod drop_target;
 pub mod editor;
+pub mod gpu_video;
 pub mod params;
 
 use audio::AudioOutputEngine;
@@ -665,10 +666,19 @@ fn get_or_init_shared_wgpu() -> Option<egui_wgpu::WgpuSetupExisting> {
     } else {
         egui_wgpu::wgpu::Limits::default()
     };
+    let required_features = if adapter
+        .features()
+        .contains(egui_wgpu::wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+    {
+        egui_wgpu::wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+    } else {
+        egui_wgpu::wgpu::Features::empty()
+    };
 
     let (device, queue) =
         block_on_future(adapter.request_device(&egui_wgpu::wgpu::DeviceDescriptor {
             label: Some("frameline shared wgpu device"),
+            required_features,
             required_limits: egui_wgpu::wgpu::Limits {
                 max_texture_dimension_2d: 4096,
                 ..base_limits

@@ -1,7 +1,10 @@
 //! FFmpeg demuxer, video/audio decoders, `swscale` RGBA scaler, and `swresample` stereo resampler.
 
 use crate::error::MediaError;
-use crate::frame_pool::{FramePublisher, compute_scaled_dimensions};
+use crate::frame_pool::{
+    DEFAULT_MAX_GPU_TEXTURE_DIM, FramePublisher, VideoColorRange, VideoColorSpace,
+    VideoFrameLayout, compute_scaled_dimensions_bounded,
+};
 use crate::runtime_loader::ensure_ffmpeg_loaded;
 use ffmpeg_next::format::{Pixel, Sample};
 use ffmpeg_next::media::Type;
@@ -46,17 +49,19 @@ pub struct MediaMetadata {
     pub audio_channels: Option<u16>,
 }
 
-/// Decoded and scaled RGBA8 video frame staged for timed presentation.
+/// Decoded video frame staged for timed presentation (planar YUV or `swscale` RGBA8 fallback).
 #[derive(Debug, Clone)]
 pub struct DecodedVideoBuffer {
-    /// Scaled frame width in pixels.
+    /// Visible frame width in pixels.
     pub width: u32,
-    /// Scaled frame height in pixels.
+    /// Visible frame height in pixels.
     pub height: u32,
     /// Presentation timestamp in seconds.
     pub pts_sec: f64,
-    /// Tightly packed RGBA8 bytes (`width * height * 4`).
-    pub rgba: Vec<u8>,
+    /// Pixel format, plane offsets/strides, and color metadata.
+    pub layout: VideoFrameLayout,
+    /// Tightly packed planar YUV or fallback RGBA8 bytes matching `layout`.
+    pub data: Vec<u8>,
 }
 
 /// Decoded and resampled stereo `f32` audio chunk staged with its starting PTS.
@@ -88,12 +93,15 @@ pub struct MediaDecoder {
     video_stream_index: usize,
     video_time_base: Rational,
     video_decoder: decoder::Video,
+    hw_backend: Option<&'static str>,
     video_decoded_frame: frame::Video,
+    hw_staging_frame: frame::Video,
     rgba_scratch: frame::Video,
     scaler: Option<scaling::Context>,
     scaler_src: Option<(Pixel, u32, u32)>,
     scaled_size: (u32, u32),
     viewport_hint: (u32, u32),
+    max_gpu_texture_dim: u32,
     host_sample_rate: SampleRate,
     audio: Option<AudioStreamState>,
     audio_trim_before_sec: Option<f64>,
@@ -122,6 +130,22 @@ impl MediaDecoder {
         host_sample_rate: SampleRate,
         target_viewport: (u32, u32),
     ) -> Result<Self, MediaError> {
+        Self::open_with_hw(path, host_sample_rate, target_viewport, true)
+    }
+
+    /// Like [`Self::open`], optionally allowing or forcing off OS hardware decode (`D3D11VA` /
+    /// `VideoToolbox` / `VAAPI` / `CUDA`) for verification and software fallback testing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MediaError`] if FFmpeg fails to load, the file cannot be opened, no video
+    /// stream is present, or decoder setup fails.
+    pub fn open_with_hw(
+        path: &Path,
+        host_sample_rate: SampleRate,
+        target_viewport: (u32, u32),
+        allow_hw: bool,
+    ) -> Result<Self, MediaError> {
         ensure_ffmpeg_loaded()?;
 
         let input = format::input(path).map_err(|source| MediaError::FileOpenFailed {
@@ -139,7 +163,8 @@ impl MediaDecoder {
         let video_stream_index = video_stream.index();
         let video_time_base = video_stream.time_base();
         let video_params = video_stream.parameters();
-        let video_codec = codec::decoder::find(video_params.id())
+        let found_codec = codec::decoder::find(video_params.id());
+        let video_codec = found_codec
             .map(|c| c.name().to_string())
             .unwrap_or_else(|| format!("{:?}", video_params.id()));
 
@@ -157,26 +182,17 @@ impl MediaDecoder {
         };
 
         let stream_duration_ticks = video_stream.duration();
-        let mut video_ctx =
-            codec::context::Context::from_parameters(video_params).map_err(|source| {
-                MediaError::UnsupportedOrCorruptStream {
-                    context: "video codec context",
-                    source,
-                }
-            })?;
-        video_ctx.set_time_base(video_time_base);
-        let decode_threads =
-            std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 6));
-        let mut video_threading = codec::threading::Config::count(decode_threads);
-        video_threading.kind = codec::threading::Type::Frame;
-        video_ctx.set_threading(video_threading);
-        let mut video_decoder = video_ctx.decoder().video().map_err(|source| {
-            MediaError::UnsupportedOrCorruptStream {
-                context: "video decoder",
-                source,
-            }
-        })?;
-        video_decoder.set_packet_time_base(video_time_base);
+        let hw_enabled =
+            allow_hw && std::env::var_os("FRAMELINE_DISABLE_HWDECODE").is_none_or(|v| v != "1");
+        let (video_decoder, hw_backend) =
+            open_video_decoder(&video_params, found_codec, video_time_base, hw_enabled)?;
+        if let Some(backend) = hw_backend {
+            tracing::info!(
+                codec = %video_codec,
+                hw_backend = backend,
+                "opened hardware-accelerated video decoder"
+            );
+        }
 
         let width = video_decoder.width();
         let height = video_decoder.height();
@@ -224,8 +240,14 @@ impl MediaDecoder {
             None
         };
 
-        let scaled_size =
-            compute_scaled_dimensions(width, height, target_viewport.0, target_viewport.1);
+        let max_gpu_texture_dim = DEFAULT_MAX_GPU_TEXTURE_DIM;
+        let scaled_size = compute_scaled_dimensions_bounded(
+            width,
+            height,
+            target_viewport.0,
+            target_viewport.1,
+            max_gpu_texture_dim,
+        );
         let metadata = MediaMetadata {
             path: path.to_path_buf(),
             width,
@@ -254,12 +276,15 @@ impl MediaDecoder {
             video_stream_index,
             video_time_base,
             video_decoder,
+            hw_backend,
             video_decoded_frame: frame::Video::empty(),
+            hw_staging_frame: frame::Video::empty(),
             rgba_scratch: frame::Video::empty(),
             scaler: None,
             scaler_src: None,
             scaled_size,
             viewport_hint: target_viewport,
+            max_gpu_texture_dim,
             host_sample_rate,
             audio,
             audio_trim_before_sec: None,
@@ -279,6 +304,11 @@ impl MediaDecoder {
     /// Returns metadata for the opened media file.
     pub fn metadata(&self) -> &MediaMetadata {
         &self.metadata
+    }
+
+    /// Returns the active hardware decode backend name (for example, `"d3d11va"`), if enabled.
+    pub fn hw_backend(&self) -> Option<&'static str> {
+        self.hw_backend
     }
 
     /// Returns `true` if all streams have finished draining after container EOF.
@@ -310,17 +340,39 @@ impl MediaDecoder {
         }
     }
 
-    /// Updates the target UI viewport size; invalidates `swscale` only past a 4 px hysteresis.
+    /// Updates the target UI viewport size; invalidates fallback `swscale` past a 4 px hysteresis.
     pub fn set_viewport_hint(&mut self, width: u32, height: u32) {
         self.viewport_hint = (width, height);
-        let next_scaled =
-            compute_scaled_dimensions(self.metadata.width, self.metadata.height, width, height);
+        let next_scaled = compute_scaled_dimensions_bounded(
+            self.metadata.width,
+            self.metadata.height,
+            width,
+            height,
+            self.max_gpu_texture_dim,
+        );
         let dw = (next_scaled.0 as i32 - self.scaled_size.0 as i32).abs();
         let dh = (next_scaled.1 as i32 - self.scaled_size.1 as i32).abs();
         if dw > SCALER_HYSTERESIS_PX || dh > SCALER_HYSTERESIS_PX {
             self.scaled_size = next_scaled;
             self.scaler = None;
         }
+    }
+
+    /// Updates the active GPU `max_texture_dimension_2d` limit before CPU `swscale` fallback triggers.
+    pub fn set_max_gpu_texture_dim(&mut self, max_dim: u32) {
+        let clamped = max_dim.max(256);
+        if self.max_gpu_texture_dim == clamped {
+            return;
+        }
+        self.max_gpu_texture_dim = clamped;
+        self.scaler = None;
+        self.scaled_size = compute_scaled_dimensions_bounded(
+            self.metadata.width,
+            self.metadata.height,
+            self.viewport_hint.0,
+            self.viewport_hint.1,
+            clamped,
+        );
     }
 
     /// Seeks the container to the nearest keyframe at or before `target` and flushes decoders.
@@ -492,11 +544,11 @@ impl MediaDecoder {
         loop {
             if should_abort.is_some_and(|abort| abort()) {
                 if let Some(prev) = best_video.take() {
-                    recycle_buffer(video_recycle, prev.rgba);
+                    recycle_buffer(video_recycle, prev.data);
                 }
                 if let Some(vq) = video_queue_out.as_deref_mut() {
                     while let Some(frame) = vq.pop_front() {
-                        recycle_buffer(video_recycle, frame.rgba);
+                        recycle_buffer(video_recycle, frame.data);
                     }
                 }
                 audio_out.clear();
@@ -515,11 +567,11 @@ impl MediaDecoder {
                                 .is_some_and(|b| b.pts_sec > live_sec + half_frame_sec);
                         if overshot {
                             if let Some(prev) = best_video.take() {
-                                recycle_buffer(video_recycle, prev.rgba);
+                                recycle_buffer(video_recycle, prev.data);
                             }
                             if let Some(vq) = video_queue_out.as_deref_mut() {
                                 while let Some(frame) = vq.pop_front() {
-                                    recycle_buffer(video_recycle, frame.rgba);
+                                    recycle_buffer(video_recycle, frame.data);
                                 }
                             }
                             audio_out.clear();
@@ -564,13 +616,13 @@ impl MediaDecoder {
                     if let Some(vq) = video_queue_out.as_deref_mut() {
                         vq.push_back(frame);
                     } else {
-                        recycle_buffer(video_recycle, frame.rgba);
+                        recycle_buffer(video_recycle, frame.data);
                     }
                     continue;
                 }
                 let pts = frame.pts_sec;
                 if let Some(prev) = best_video.replace(frame) {
-                    recycle_buffer(video_recycle, prev.rgba);
+                    recycle_buffer(video_recycle, prev.data);
                 }
                 if pts + half_frame_sec >= effective_target {
                     landed = true;
@@ -584,8 +636,15 @@ impl MediaDecoder {
 
         if let Some(mut frame) = best_video {
             let pts_sec = frame.pts_sec;
-            frame_pub.swap_frame(frame.width, frame.height, pts_sec, epoch, &mut frame.rgba);
-            recycle_buffer(video_recycle, frame.rgba);
+            frame_pub.swap_video_frame(
+                frame.width,
+                frame.height,
+                pts_sec,
+                epoch,
+                frame.layout,
+                &mut frame.data,
+            );
+            recycle_buffer(video_recycle, frame.data);
             Ok(Some(pts_sec))
         } else if allow_eof_fallback && let Some(last_pts) = self.last_skipped_video_pts {
             // Seeking at/after the final frame: re-land on the last frame that was skipped.
@@ -875,21 +934,70 @@ impl MediaDecoder {
         video_recycle: &mut Vec<Vec<u8>>,
         min_scale_pts_sec: Option<f64>,
     ) -> Result<(), MediaError> {
-        for _ in 0..MAX_SEND_EAGAIN_RETRIES {
-            match self.video_decoder.send_packet(packet) {
-                Ok(()) => {
-                    return self.drain_video_frames(video_out, video_recycle, min_scale_pts_sec);
-                }
-                Err(err) if is_eagain(&err) => {
-                    self.drain_video_frames(video_out, video_recycle, min_scale_pts_sec)?;
-                }
-                Err(source) => {
-                    return Err(MediaError::DecodeFailed {
-                        context: "sending video packet",
-                        source,
-                    });
+        let mut retried_after_sw_fallback = false;
+        loop {
+            let mut batch_res = Ok(());
+            for _ in 0..MAX_SEND_EAGAIN_RETRIES {
+                match self.video_decoder.send_packet(packet) {
+                    Ok(()) => {
+                        batch_res =
+                            self.drain_video_frames(video_out, video_recycle, min_scale_pts_sec);
+                        break;
+                    }
+                    Err(err) if is_eagain(&err) => {
+                        if let Err(err) =
+                            self.drain_video_frames(video_out, video_recycle, min_scale_pts_sec)
+                        {
+                            batch_res = Err(err);
+                            break;
+                        }
+                    }
+                    Err(source) => {
+                        batch_res = Err(MediaError::DecodeFailed {
+                            context: "sending video packet",
+                            source,
+                        });
+                        break;
+                    }
                 }
             }
+            match batch_res {
+                Ok(()) => return Ok(()),
+                Err(err) if self.hw_backend.is_some() && !retried_after_sw_fallback => {
+                    tracing::warn!(
+                        error = %err,
+                        hw_backend = self.hw_backend,
+                        "hardware video decode failed at runtime; falling back to software decoder"
+                    );
+                    retried_after_sw_fallback = true;
+                    for frame in video_out.drain(..) {
+                        recycle_buffer(video_recycle, frame.data);
+                    }
+                    self.fallback_to_software_decoder()?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn fallback_to_software_decoder(&mut self) -> Result<(), MediaError> {
+        let stream = self.input.stream(self.video_stream_index).ok_or_else(|| {
+            MediaError::NoVideoStream {
+                path: self.metadata.path.clone(),
+            }
+        })?;
+        let params = stream.parameters();
+        let found_codec = codec::decoder::find(params.id());
+        let (sw_decoder, _) =
+            open_video_decoder(&params, found_codec, self.video_time_base, false)?;
+        self.video_decoder = sw_decoder;
+        self.hw_backend = None;
+        unref_video_frame(&mut self.video_decoded_frame);
+        unref_video_frame(&mut self.hw_staging_frame);
+        self.scaler = None;
+        self.scaler_src = None;
+        if let Some(last_pts) = self.last_video_pts_sec {
+            let _ = self.seek(Seconds::clamped(last_pts));
         }
         Ok(())
     }
@@ -956,6 +1064,7 @@ impl MediaDecoder {
                             self.last_skipped_video_pts
                                 .map_or(frame_pts, |prev| prev.max(frame_pts)),
                         );
+                        unref_video_frame(&mut self.video_decoded_frame);
                         continue;
                     }
 
@@ -978,89 +1087,37 @@ impl MediaDecoder {
         pts_sec: f64,
         video_recycle: &mut Vec<Vec<u8>>,
     ) -> Result<DecodedVideoBuffer, MediaError> {
-        let src_fmt = self.video_decoded_frame.format();
-        let src_w = self.video_decoded_frame.width();
-        let src_h = self.video_decoded_frame.height();
-        if src_fmt == Pixel::None || src_w == 0 || src_h == 0 {
-            return Err(MediaError::ScalerInitFailed {
-                source: ffmpeg_next::Error::InvalidData,
-            });
-        }
-
-        let target_dst =
-            compute_scaled_dimensions(src_w, src_h, self.viewport_hint.0, self.viewport_hint.1);
-        self.scaled_size = target_dst;
-
-        let needs_rebuild =
-            self.scaler.is_none() || self.scaler_src != Some((src_fmt, src_w, src_h));
-        if needs_rebuild {
-            let ctx = scaling::Context::get(
-                src_fmt,
-                src_w,
-                src_h,
-                Pixel::RGBA,
-                target_dst.0,
-                target_dst.1,
-                scaling::Flags::FAST_BILINEAR,
+        let res = if is_hw_video_frame(&self.video_decoded_frame) {
+            transfer_hw_frame_to_cpu(&self.video_decoded_frame, &mut self.hw_staging_frame)?;
+            unref_video_frame(&mut self.video_decoded_frame);
+            convert_cpu_video_frame(
+                &self.hw_staging_frame,
+                &mut self.scaler,
+                &mut self.scaler_src,
+                &mut self.rgba_scratch,
+                &mut self.scaled_size,
+                self.viewport_hint,
+                self.max_gpu_texture_dim,
+                pts_sec,
+                video_recycle,
             )
-            .map_err(|source| MediaError::ScalerInitFailed { source })?;
-            self.scaler = Some(ctx);
-            self.scaler_src = Some((src_fmt, src_w, src_h));
-            self.rgba_scratch = frame::Video::empty();
+        } else {
+            convert_cpu_video_frame(
+                &self.video_decoded_frame,
+                &mut self.scaler,
+                &mut self.scaler_src,
+                &mut self.rgba_scratch,
+                &mut self.scaled_size,
+                self.viewport_hint,
+                self.max_gpu_texture_dim,
+                pts_sec,
+                video_recycle,
+            )
+        };
+        if self.hw_backend.is_some() {
+            unref_video_frame(&mut self.video_decoded_frame);
         }
-
-        if let Some(scaler) = &mut self.scaler {
-            match scaler.run(&self.video_decoded_frame, &mut self.rgba_scratch) {
-                Ok(()) => {}
-                Err(ffmpeg_next::Error::InputChanged) => {
-                    scaler.cached(
-                        src_fmt,
-                        src_w,
-                        src_h,
-                        Pixel::RGBA,
-                        target_dst.0,
-                        target_dst.1,
-                        scaling::Flags::FAST_BILINEAR,
-                    );
-                    self.scaler_src = Some((src_fmt, src_w, src_h));
-                    self.rgba_scratch = frame::Video::empty();
-                    scaler
-                        .run(&self.video_decoded_frame, &mut self.rgba_scratch)
-                        .map_err(|source| MediaError::ScalerInitFailed { source })?;
-                }
-                Err(source) => return Err(MediaError::ScalerInitFailed { source }),
-            }
-        }
-
-        let dst_w = self.rgba_scratch.width();
-        let dst_h = self.rgba_scratch.height();
-        let row_bytes = (dst_w as usize) * 4;
-        let total_bytes = row_bytes * (dst_h as usize);
-        let src_stride = self.rgba_scratch.stride(0);
-        let src_data = self.rgba_scratch.data(0);
-
-        let mut rgba = video_recycle.pop().unwrap_or_default();
-        if rgba.capacity() > total_bytes.saturating_mul(2) {
-            rgba.clear();
-            rgba.shrink_to(total_bytes);
-        }
-        rgba.resize(total_bytes, 0);
-
-        for y in 0..(dst_h as usize) {
-            let src_start = y * src_stride;
-            let dst_start = y * row_bytes;
-            if src_start + row_bytes <= src_data.len() {
-                rgba[dst_start..dst_start + row_bytes]
-                    .copy_from_slice(&src_data[src_start..src_start + row_bytes]);
-            }
-        }
-
-        Ok(DecodedVideoBuffer {
-            width: dst_w,
-            height: dst_h,
-            pts_sec,
-            rgba,
-        })
+        res
     }
 
     fn drain_audio_frames(
@@ -1226,12 +1283,141 @@ impl MediaDecoder {
     }
 }
 
-/// Returns an unused RGBA buffer back to the caller's pool up to the cap.
+/// Returns an unused frame buffer back to the caller's pool up to the cap.
 pub fn recycle_buffer(pool: &mut Vec<Vec<u8>>, mut buf: Vec<u8>) {
     if pool.len() < RECYCLABLE_BUFFER_POOL_LIMIT {
         buf.clear();
         pool.push(buf);
     }
+}
+
+fn take_recycled_buffer(pool: &mut Vec<Vec<u8>>, total_bytes: usize) -> Vec<u8> {
+    let mut buf = pool.pop().unwrap_or_default();
+    if buf.capacity() > total_bytes.saturating_mul(2) {
+        buf.clear();
+        buf.shrink_to(total_bytes);
+    }
+    buf.resize(total_bytes, 0);
+    buf
+}
+
+fn extract_color_metadata(
+    raw_frame: *const ffi::AVFrame,
+    src_fmt: Pixel,
+    src_h: u32,
+) -> (VideoColorSpace, VideoColorRange) {
+    // SAFETY: `raw_frame` points to the live `AVFrame` owned by `self.video_decoded_frame`
+    // for the duration of this call.
+    let (raw_spc, raw_range) = unsafe { ((*raw_frame).colorspace, (*raw_frame).color_range) };
+
+    let color_space = match raw_spc {
+        ffi::AVColorSpace::AVCOL_SPC_BT470BG
+        | ffi::AVColorSpace::AVCOL_SPC_SMPTE170M
+        | ffi::AVColorSpace::AVCOL_SPC_SMPTE240M => VideoColorSpace::Bt601,
+        ffi::AVColorSpace::AVCOL_SPC_BT2020_NCL | ffi::AVColorSpace::AVCOL_SPC_BT2020_CL => {
+            VideoColorSpace::Bt2020
+        }
+        ffi::AVColorSpace::AVCOL_SPC_BT709 => VideoColorSpace::Bt709,
+        _ if src_h < 720 => VideoColorSpace::Bt601,
+        _ => VideoColorSpace::Bt709,
+    };
+
+    let color_range = match raw_range {
+        ffi::AVColorRange::AVCOL_RANGE_JPEG => VideoColorRange::Full,
+        ffi::AVColorRange::AVCOL_RANGE_MPEG => VideoColorRange::Limited,
+        _ if matches!(src_fmt, Pixel::YUVJ420P) => VideoColorRange::Full,
+        _ => VideoColorRange::Limited,
+    };
+
+    (color_space, color_range)
+}
+
+fn copy_strided_plane_rows(
+    src_ptr: *const u8,
+    src_linesize: i32,
+    row_bytes: usize,
+    rows: u32,
+    dst: &mut [u8],
+) -> bool {
+    if src_ptr.is_null() || src_linesize <= 0 {
+        return false;
+    }
+    let src_stride = src_linesize as usize;
+    if src_stride < row_bytes {
+        return false;
+    }
+    let rows_usize = rows as usize;
+    let Some(expected_len) = row_bytes.checked_mul(rows_usize) else {
+        return false;
+    };
+    if dst.len() < expected_len {
+        return false;
+    }
+
+    for y in 0..rows_usize {
+        // SAFETY: `src_ptr` belongs to an active decoded `AVFrame` plane with valid stride
+        // `src_stride >= row_bytes` for all `0..rows_usize`.
+        let src_row = unsafe { std::slice::from_raw_parts(src_ptr.add(y * src_stride), row_bytes) };
+        let dst_start = y * row_bytes;
+        dst[dst_start..dst_start + row_bytes].copy_from_slice(src_row);
+    }
+    true
+}
+
+fn pack_native_yuv_frame(
+    frame: &frame::Video,
+    src_fmt: Pixel,
+    src_w: u32,
+    src_h: u32,
+    max_gpu_texture_dim: u32,
+    pts_sec: f64,
+    video_recycle: &mut Vec<Vec<u8>>,
+) -> Option<DecodedVideoBuffer> {
+    if src_w > max_gpu_texture_dim || src_h > max_gpu_texture_dim {
+        return None;
+    }
+
+    // SAFETY: `frame` is an initialized `frame::Video` borrowed for the duration of this call.
+    let raw = unsafe { frame.as_ptr() };
+    let (color_space, color_range) = extract_color_metadata(raw, src_fmt, src_h);
+    let layout = match src_fmt {
+        Pixel::NV12 => VideoFrameLayout::nv12(src_w, src_h, color_space, color_range),
+        Pixel::YUV420P | Pixel::YUVJ420P => {
+            VideoFrameLayout::yuv420p(src_w, src_h, color_space, color_range)
+        }
+        Pixel::P010LE => VideoFrameLayout::p010(src_w, src_h, color_space, color_range),
+        _ => return None,
+    };
+
+    let total_bytes = layout.required_buffer_bytes(src_w, src_h)?;
+    // SAFETY: `raw` is a valid non-null `AVFrame` borrowed from `frame`.
+    let (planes, linesizes) = unsafe { ((*raw).data, (*raw).linesize) };
+
+    let mut data = take_recycled_buffer(video_recycle, total_bytes);
+    for plane_idx in 0..layout.plane_count() {
+        let (_, rows, row_bytes) = layout.plane_dimensions(src_w, src_h, plane_idx)?;
+        let offset = layout.plane_offsets[plane_idx];
+        let plane_len = row_bytes.checked_mul(rows as usize)?;
+        let dst_slice = data.get_mut(offset..offset + plane_len)?;
+        if !copy_strided_plane_rows(
+            planes[plane_idx],
+            linesizes[plane_idx],
+            row_bytes,
+            rows,
+            dst_slice,
+        ) {
+            recycle_buffer(video_recycle, data);
+            return None;
+        }
+    }
+
+    Some(DecodedVideoBuffer {
+        width: src_w,
+        height: src_h,
+        pts_sec,
+        layout,
+        data,
+    })
 }
 
 fn push_resampled_audio_frame(
@@ -1336,4 +1522,389 @@ fn is_eagain(err: &ffmpeg_next::Error) -> bool {
 
 fn is_eagain_or_eof(err: &ffmpeg_next::Error) -> bool {
     matches!(err, ffmpeg_next::Error::Eof) || is_eagain(err)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HwBackendCandidate {
+    device_type: ffi::AVHWDeviceType,
+    pix_fmt: ffi::AVPixelFormat,
+    name: &'static str,
+}
+
+fn hw_backend_candidates() -> &'static [HwBackendCandidate] {
+    #[cfg(target_os = "windows")]
+    {
+        &[HwBackendCandidate {
+            device_type: ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
+            pix_fmt: ffi::AVPixelFormat::AV_PIX_FMT_D3D11,
+            name: "d3d11va",
+        }]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        &[HwBackendCandidate {
+            device_type: ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
+            pix_fmt: ffi::AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX,
+            name: "videotoolbox",
+        }]
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        &[
+            HwBackendCandidate {
+                device_type: ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
+                pix_fmt: ffi::AVPixelFormat::AV_PIX_FMT_VAAPI,
+                name: "vaapi",
+            },
+            HwBackendCandidate {
+                device_type: ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
+                pix_fmt: ffi::AVPixelFormat::AV_PIX_FMT_CUDA,
+                name: "cuda",
+            },
+        ]
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", unix)))]
+    {
+        &[]
+    }
+}
+
+fn hw_pix_fmt_for_device(device_type: ffi::AVHWDeviceType) -> Option<ffi::AVPixelFormat> {
+    match device_type {
+        ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA => Some(ffi::AVPixelFormat::AV_PIX_FMT_D3D11),
+        ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VIDEOTOOLBOX => {
+            Some(ffi::AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX)
+        }
+        ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI => Some(ffi::AVPixelFormat::AV_PIX_FMT_VAAPI),
+        ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA => Some(ffi::AVPixelFormat::AV_PIX_FMT_CUDA),
+        _ => None,
+    }
+}
+
+fn codec_supports_hw_candidate(codec: ffmpeg_next::Codec, candidate: HwBackendCandidate) -> bool {
+    let mut index = 0_i32;
+    loop {
+        // SAFETY: `codec.as_ptr()` is a static/valid `AVCodec` descriptor and `index >= 0`.
+        let cfg = unsafe { ffi::avcodec_get_hw_config(codec.as_ptr(), index) };
+        if cfg.is_null() {
+            return false;
+        }
+        // SAFETY: `cfg` is non-null and points to a static `AVCodecHWConfig`.
+        let cfg_ref = unsafe { &*cfg };
+        let supports_device_ctx =
+            (cfg_ref.methods & ffi::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as i32) != 0;
+        if supports_device_ctx
+            && cfg_ref.device_type == candidate.device_type
+            && cfg_ref.pix_fmt == candidate.pix_fmt
+        {
+            return true;
+        }
+        index += 1;
+    }
+}
+
+/// # Safety
+/// Called by FFmpeg inside `AVCodecContext` when negotiating decoder pixel formats.
+/// `ctx` and `pix_fmts` must be valid pointers provided by libavcodec, with `pix_fmts`
+/// terminated by `AV_PIX_FMT_NONE`.
+unsafe extern "C" fn hw_get_format(
+    ctx: *mut ffi::AVCodecContext,
+    pix_fmts: *const ffi::AVPixelFormat,
+) -> ffi::AVPixelFormat {
+    let pick = std::panic::catch_unwind(|| {
+        if pix_fmts.is_null() {
+            return ffi::AVPixelFormat::AV_PIX_FMT_NONE;
+        }
+
+        let desired_hw = if !ctx.is_null() {
+            // SAFETY: Caller (`libavcodec`) guarantees `ctx` is valid for the callback duration.
+            let hw_ref = unsafe { (*ctx).hw_device_ctx };
+            if !hw_ref.is_null() {
+                // SAFETY: `hw_ref` is a live `AVBufferRef` wrapping an `AVHWDeviceContext`.
+                let hw_dev_data = unsafe { (*hw_ref).data as *const ffi::AVHWDeviceContext };
+                if !hw_dev_data.is_null() {
+                    // SAFETY: `hw_dev_data` points to the initialized `AVHWDeviceContext`.
+                    let dev_type = unsafe { (*hw_dev_data).type_ };
+                    hw_pix_fmt_for_device(dev_type)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut sw_fallback = None;
+        let mut idx = 0_usize;
+        loop {
+            // SAFETY: `pix_fmts` is `AV_PIX_FMT_NONE`-terminated per FFmpeg's `get_format` contract.
+            let fmt = unsafe { *pix_fmts.add(idx) };
+            if fmt == ffi::AVPixelFormat::AV_PIX_FMT_NONE {
+                break;
+            }
+            if desired_hw == Some(fmt) {
+                return fmt;
+            }
+            if sw_fallback.is_none()
+                && !matches!(
+                    fmt,
+                    ffi::AVPixelFormat::AV_PIX_FMT_D3D11
+                        | ffi::AVPixelFormat::AV_PIX_FMT_D3D11VA_VLD
+                        | ffi::AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX
+                        | ffi::AVPixelFormat::AV_PIX_FMT_VAAPI
+                        | ffi::AVPixelFormat::AV_PIX_FMT_CUDA
+                )
+            {
+                sw_fallback = Some(fmt);
+            }
+            idx += 1;
+        }
+
+        sw_fallback.unwrap_or(ffi::AVPixelFormat::AV_PIX_FMT_NONE)
+    });
+
+    pick.unwrap_or(ffi::AVPixelFormat::AV_PIX_FMT_NONE)
+}
+
+fn open_video_decoder(
+    video_params: &codec::Parameters,
+    found_codec: Option<ffmpeg_next::Codec>,
+    video_time_base: Rational,
+    allow_hw: bool,
+) -> Result<(decoder::Video, Option<&'static str>), MediaError> {
+    if allow_hw && let Some(codec) = found_codec {
+        for &candidate in hw_backend_candidates() {
+            if !codec_supports_hw_candidate(codec, candidate) {
+                continue;
+            }
+            let mut hw_ctx_ptr: *mut ffi::AVBufferRef = std::ptr::null_mut();
+            // SAFETY: Output pointer is valid; null device/opts let FFmpeg pick the default GPU adapter.
+            let ret = unsafe {
+                ffi::av_hwdevice_ctx_create(
+                    &mut hw_ctx_ptr,
+                    candidate.device_type,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if ret < 0 || hw_ctx_ptr.is_null() {
+                continue;
+            }
+
+            let Ok(mut video_ctx) = codec::context::Context::from_parameters(video_params.clone())
+            else {
+                // SAFETY: `hw_ctx_ptr` was returned by `av_hwdevice_ctx_create` and is not attached yet.
+                unsafe { ffi::av_buffer_unref(&mut hw_ctx_ptr) };
+                continue;
+            };
+            video_ctx.set_time_base(video_time_base);
+
+            let mut hw_threading = codec::threading::Config::count(1);
+            hw_threading.kind = codec::threading::Type::Slice;
+            video_ctx.set_threading(hw_threading);
+
+            // SAFETY: `video_ctx.as_mut_ptr()` is an unopened `AVCodecContext` owned by `video_ctx`.
+            // Transferring `hw_ctx_ptr` hands FFmpeg ownership so `avcodec_free_context` unrefs it.
+            unsafe {
+                let raw = video_ctx.as_mut_ptr();
+                (*raw).hw_device_ctx = hw_ctx_ptr;
+                (*raw).get_format = Some(hw_get_format);
+                (*raw).extra_hw_frames = 8;
+            }
+
+            match video_ctx.decoder().open_as(codec) {
+                Ok(opened) => {
+                    let Ok(mut dec) = opened.video() else {
+                        continue;
+                    };
+                    dec.set_packet_time_base(video_time_base);
+                    return Ok((dec, Some(candidate.name)));
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        hw_backend = candidate.name,
+                        "failed to open HW video decoder; trying next candidate or SW fallback"
+                    );
+                }
+            }
+        }
+    }
+
+    let mut video_ctx =
+        codec::context::Context::from_parameters(video_params.clone()).map_err(|source| {
+            MediaError::UnsupportedOrCorruptStream {
+                context: "video codec context",
+                source,
+            }
+        })?;
+    video_ctx.set_time_base(video_time_base);
+    let decode_threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 6));
+    let mut video_threading = codec::threading::Config::count(decode_threads);
+    video_threading.kind = codec::threading::Type::Frame;
+    video_ctx.set_threading(video_threading);
+    let mut video_decoder =
+        video_ctx
+            .decoder()
+            .video()
+            .map_err(|source| MediaError::UnsupportedOrCorruptStream {
+                context: "video decoder",
+                source,
+            })?;
+    video_decoder.set_packet_time_base(video_time_base);
+    Ok((video_decoder, None))
+}
+
+fn is_hw_video_frame(frame: &frame::Video) -> bool {
+    // SAFETY: `frame` is a live initialized `AVFrame`.
+    let raw = unsafe { frame.as_ptr() };
+    // SAFETY: Reading `format` and `hw_frames_ctx` on the non-null `AVFrame` owned by `frame`.
+    let (fmt, has_hw_ctx) = unsafe { ((*raw).format, !(*raw).hw_frames_ctx.is_null()) };
+    has_hw_ctx
+        || matches!(
+            fmt,
+            x if x == ffi::AVPixelFormat::AV_PIX_FMT_D3D11 as i32
+                || x == ffi::AVPixelFormat::AV_PIX_FMT_D3D11VA_VLD as i32
+                || x == ffi::AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX as i32
+                || x == ffi::AVPixelFormat::AV_PIX_FMT_VAAPI as i32
+                || x == ffi::AVPixelFormat::AV_PIX_FMT_CUDA as i32
+        )
+}
+
+fn unref_video_frame(frame: &mut frame::Video) {
+    // SAFETY: `frame` holds a valid `AVFrame`; `av_frame_unref` resets references and releases any
+    // backing GPU hardware surface back to its pool cleanly.
+    unsafe { ffi::av_frame_unref(frame.as_mut_ptr()) };
+}
+
+fn transfer_hw_frame_to_cpu(
+    hw_frame: &frame::Video,
+    sw_staging: &mut frame::Video,
+) -> Result<(), MediaError> {
+    unref_video_frame(sw_staging);
+    // SAFETY: Both `sw_staging` (cleared/unreffed) and `hw_frame` (live decoded HW frame) are valid
+    // `AVFrame` pointers owned by `MediaDecoder` on the worker thread.
+    let ret =
+        unsafe { ffi::av_hwframe_transfer_data(sw_staging.as_mut_ptr(), hw_frame.as_ptr(), 0) };
+    if ret < 0 {
+        return Err(MediaError::DecodeFailed {
+            context: "transferring HW video frame to CPU",
+            source: ffmpeg_next::Error::from(ret),
+        });
+    }
+    // Preserve `colorspace`, `color_range`, and timestamp metadata from the decoded HW frame.
+    // SAFETY: Both `sw_staging` and `hw_frame` are valid initialized `AVFrame` structs.
+    let _ = unsafe { ffi::av_frame_copy_props(sw_staging.as_mut_ptr(), hw_frame.as_ptr()) };
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn convert_cpu_video_frame(
+    cpu_frame: &frame::Video,
+    scaler: &mut Option<scaling::Context>,
+    scaler_src: &mut Option<(Pixel, u32, u32)>,
+    rgba_scratch: &mut frame::Video,
+    scaled_size: &mut (u32, u32),
+    viewport_hint: (u32, u32),
+    max_gpu_texture_dim: u32,
+    pts_sec: f64,
+    video_recycle: &mut Vec<Vec<u8>>,
+) -> Result<DecodedVideoBuffer, MediaError> {
+    let src_fmt = cpu_frame.format();
+    let src_w = cpu_frame.width();
+    let src_h = cpu_frame.height();
+    if src_fmt == Pixel::None || src_w == 0 || src_h == 0 {
+        return Err(MediaError::ScalerInitFailed {
+            source: ffmpeg_next::Error::InvalidData,
+        });
+    }
+
+    if let Some(native) = pack_native_yuv_frame(
+        cpu_frame,
+        src_fmt,
+        src_w,
+        src_h,
+        max_gpu_texture_dim,
+        pts_sec,
+        video_recycle,
+    ) {
+        return Ok(native);
+    }
+
+    let target_dst = compute_scaled_dimensions_bounded(
+        src_w,
+        src_h,
+        viewport_hint.0,
+        viewport_hint.1,
+        max_gpu_texture_dim,
+    );
+    *scaled_size = target_dst;
+
+    let needs_rebuild = scaler.is_none() || *scaler_src != Some((src_fmt, src_w, src_h));
+    if needs_rebuild {
+        let ctx = scaling::Context::get(
+            src_fmt,
+            src_w,
+            src_h,
+            Pixel::RGBA,
+            target_dst.0,
+            target_dst.1,
+            scaling::Flags::FAST_BILINEAR,
+        )
+        .map_err(|source| MediaError::ScalerInitFailed { source })?;
+        *scaler = Some(ctx);
+        *scaler_src = Some((src_fmt, src_w, src_h));
+        *rgba_scratch = frame::Video::empty();
+    }
+
+    if let Some(active_scaler) = scaler.as_mut() {
+        match active_scaler.run(cpu_frame, rgba_scratch) {
+            Ok(()) => {}
+            Err(ffmpeg_next::Error::InputChanged) => {
+                active_scaler.cached(
+                    src_fmt,
+                    src_w,
+                    src_h,
+                    Pixel::RGBA,
+                    target_dst.0,
+                    target_dst.1,
+                    scaling::Flags::FAST_BILINEAR,
+                );
+                *scaler_src = Some((src_fmt, src_w, src_h));
+                *rgba_scratch = frame::Video::empty();
+                active_scaler
+                    .run(cpu_frame, rgba_scratch)
+                    .map_err(|source| MediaError::ScalerInitFailed { source })?;
+            }
+            Err(source) => return Err(MediaError::ScalerInitFailed { source }),
+        }
+    }
+
+    let dst_w = rgba_scratch.width();
+    let dst_h = rgba_scratch.height();
+    let row_bytes = (dst_w as usize) * 4;
+    let total_bytes = row_bytes * (dst_h as usize);
+    let src_stride = rgba_scratch.stride(0);
+    let src_data = rgba_scratch.data(0);
+
+    let mut data = take_recycled_buffer(video_recycle, total_bytes);
+    for y in 0..(dst_h as usize) {
+        let src_start = y * src_stride;
+        let dst_start = y * row_bytes;
+        if src_start + row_bytes <= src_data.len() {
+            data[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&src_data[src_start..src_start + row_bytes]);
+        }
+    }
+
+    Ok(DecodedVideoBuffer {
+        width: dst_w,
+        height: dst_h,
+        pts_sec,
+        layout: VideoFrameLayout::rgba8(dst_w),
+        data,
+    })
 }

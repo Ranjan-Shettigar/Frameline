@@ -142,6 +142,10 @@ impl Renderer {
             .max_texture_dimension_2d as usize
     }
 
+    pub fn render_state(&self) -> &Arc<RenderState> {
+        &self.render_state
+    }
+
     fn configure_surface(&self, width: u32, height: u32) {
         let usage = TextureUsages::RENDER_ATTACHMENT;
 

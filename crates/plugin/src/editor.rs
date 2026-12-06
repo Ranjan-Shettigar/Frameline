@@ -3,13 +3,14 @@
 
 use crate::SharedPluginState;
 use crate::drop_target::{DropTargetGuard, query_parent_and_child_client_sizes};
+use crate::gpu_video::GpuVideoPresenter;
 use crate::params::{
     MAX_EDITOR_HEIGHT, MAX_EDITOR_WIDTH, MIN_EDITOR_HEIGHT, MIN_EDITOR_WIDTH, PlaybackModeParam,
 };
 use egui::{
-    Align2, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Image, Key as EguiKey, Label,
-    Mesh, Rect, RichText, Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
-    UiBuilder, Vec2, epaint::PathShape, load::SizedTexture, pos2,
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Image, Key as EguiKey, Label, Mesh, Rect,
+    RichText, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2, epaint::PathShape,
+    load::SizedTexture, pos2,
 };
 use nice_plug::context::gui::GuiContext;
 use nice_plug::prelude::*;
@@ -341,8 +342,7 @@ pub struct VideoPlayerApp {
     gui_context: Option<GuiContext>,
     egui_ctx: Option<egui::Context>,
     frame_rx: Option<FrameReceiver>,
-    texture: Option<TextureHandle>,
-    last_uploaded_gen: u64,
+    gpu_video: Option<GpuVideoPresenter>,
     drop_target: Option<DropTargetGuard>,
     file_dialog_open: Arc<AtomicBool>,
     last_viewport_hint: (u32, u32),
@@ -383,8 +383,7 @@ impl VideoPlayerApp {
             gui_context: None,
             egui_ctx: None,
             frame_rx: None,
-            texture: None,
-            last_uploaded_gen: 0,
+            gpu_video: None,
             drop_target: None,
             file_dialog_open: Arc::new(AtomicBool::new(false)),
             last_viewport_hint: (0, 0),
@@ -556,12 +555,18 @@ impl VideoPlayerApp {
         dt
     }
 
-    fn pull_and_upload_frame(&mut self, ctx: &egui::Context) {
+    fn pull_and_upload_frame(&mut self, frame: &Frame) {
+        let render_state = frame.wgpu_render_state();
+        let gpu = self
+            .gpu_video
+            .get_or_insert_with(|| GpuVideoPresenter::new(render_state));
+
         if matches!(
             &self.cached_status,
             MediaStatus::Empty | MediaStatus::Error { .. }
         ) {
-            self.texture = None;
+            gpu.clear(render_state);
+            return;
         }
         if self.frame_rx.is_none() {
             self.frame_rx = self.shared.take_pending_frame_rx();
@@ -570,39 +575,9 @@ impl VideoPlayerApp {
             return;
         };
 
-        let fresh = frame_rx.poll_latest().is_some();
+        let _fresh = frame_rx.poll_latest();
         let current = frame_rx.current();
-        if current.width == 0 || current.height == 0 {
-            if fresh {
-                self.texture = None;
-                self.last_uploaded_gen = current.generation;
-            }
-            return;
-        }
-
-        let needs_upload =
-            fresh || self.texture.is_none() || current.generation != self.last_uploaded_gen;
-        if !needs_upload {
-            return;
-        }
-
-        let expected_len = (current.width as usize)
-            .saturating_mul(current.height as usize)
-            .saturating_mul(4);
-        if current.rgba.len() != expected_len {
-            return;
-        }
-
-        let image = ColorImage::from_rgba_unmultiplied(
-            [current.width as usize, current.height as usize],
-            &current.rgba,
-        );
-        if let Some(tex) = &mut self.texture {
-            tex.set(image, TextureOptions::LINEAR);
-        } else {
-            self.texture = Some(ctx.load_texture("video_frame", image, TextureOptions::LINEAR));
-        }
-        self.last_uploaded_gen = current.generation;
+        let _ = gpu.present_frame(render_state, current);
     }
 
     fn update_viewport_hint(&mut self, ui: &Ui, root_rect: Rect) {
@@ -688,7 +663,11 @@ impl VideoPlayerApp {
     }
 
     fn render_video_canvas(&mut self, ui: &mut Ui, root_rect: Rect, metrics: &ControlMetrics) {
-        let canvas_bg = if self.texture.is_some() {
+        let active_tex = self
+            .gpu_video
+            .as_ref()
+            .and_then(GpuVideoPresenter::current_texture);
+        let canvas_bg = if active_tex.is_some() {
             BG_VIDEO
         } else {
             BG_CANVAS
@@ -696,18 +675,16 @@ impl VideoPlayerApp {
         ui.painter().rect_filled(root_rect, 0.0, canvas_bg);
         self.update_viewport_hint(ui, root_rect);
 
-        if let Some(tex) = &self.texture {
+        if let Some((tex_id, (tw, th))) = active_tex {
             let aspect = match &self.cached_status {
                 MediaStatus::Ready { metadata } if metadata.height > 0 => {
                     metadata.width as f32 / metadata.height as f32
                 }
-                _ => {
-                    let s = tex.size_vec2();
-                    if s.y > 0.0 { s.x / s.y } else { 16.0 / 9.0 }
-                }
+                _ if th > 0 => tw as f32 / th as f32,
+                _ => 16.0 / 9.0,
             };
             let fitted = fit_aspect_rect(root_rect, aspect);
-            Image::new(SizedTexture::new(tex.id(), fitted.size())).paint_at(ui, fitted);
+            Image::new(SizedTexture::new(tex_id, fitted.size())).paint_at(ui, fitted);
         } else {
             let bottom_reserved = metrics.bottom_content_height() + 8.0;
             let top_clear = if matches!(&self.cached_status, MediaStatus::Empty) {
@@ -2201,10 +2178,15 @@ impl NiceEguiApp for VideoPlayerApp {
             self.frame_rx = self.shared.take_pending_frame_rx();
         }
         self.drop_target = None;
-        self.texture = None;
+        let render_state = frame.wgpu_render_state();
+        let presenter = GpuVideoPresenter::new(render_state);
+        self.shared
+            .send_media_command(MediaCommand::SetMaxGpuTextureDim(
+                presenter.max_texture_dim(),
+            ));
+        self.gpu_video = Some(presenter);
         self.egui_ctx = None;
         self.gui_context = None;
-        self.last_uploaded_gen = 0;
         self.last_viewport_hint = (0, 0);
         self.pending_viewport_hint = None;
         self.knob_dragging = false;
@@ -2261,15 +2243,15 @@ impl NiceEguiApp for VideoPlayerApp {
         self.refresh_cached_status();
         self.handle_keyboard(ui, frame);
 
-        let ctx_clone = ui.ctx().clone();
-        self.pull_and_upload_frame(&ctx_clone);
+        self.pull_and_upload_frame(frame);
 
         // Keep `CentralPanel::default()` outer margin seamlessly matching the canvas.
-        let panel_bg = if self.texture.is_some() {
-            BG_VIDEO
-        } else {
-            BG_CANVAS
-        };
+        let has_video_tex = self
+            .gpu_video
+            .as_ref()
+            .and_then(GpuVideoPresenter::current_texture)
+            .is_some();
+        let panel_bg = if has_video_tex { BG_VIDEO } else { BG_CANVAS };
         ui.style_mut().visuals.panel_fill = panel_bg;
 
         if self.shared.playback_target.is_playing() {
@@ -2313,7 +2295,7 @@ impl NiceEguiApp for VideoPlayerApp {
             self.shared.return_frame_rx(rx);
         }
         self.drop_target = None;
-        self.texture = None;
+        self.gpu_video = None;
         self.egui_ctx = None;
         self.gui_context = None;
         self.pending_viewport_hint = None;

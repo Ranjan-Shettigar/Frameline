@@ -319,6 +319,13 @@ impl Frame {
     pub fn gl(&self) -> &std::sync::Arc<egui_glow::glow::Context> {
         &self.renderer.glow_context
     }
+
+    /// Returns the underlying `egui_wgpu::RenderState` (`Device`, `Queue`, and `Renderer`)
+    /// so applications can upload GPU textures and manage native `egui::TextureId`s.
+    #[cfg(feature = "wgpu")]
+    pub fn wgpu_render_state(&self) -> &std::sync::Arc<egui_wgpu::RenderState> {
+        self.renderer.render_state()
+    }
 }
 
 /// Describes how to handle capturing key events from the host.

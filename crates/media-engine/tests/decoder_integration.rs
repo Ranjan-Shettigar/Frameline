@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use video_player_media::{
     AtomicPlaybackTarget, MediaCommand, MediaDecoder, MediaEngine, MediaError, MediaStatus,
-    create_frame_channel,
+    VideoPixelFormat, create_frame_channel,
 };
 use video_player_sync::{SampleRate, Seconds, SyncAction, TimelineEpoch};
 
@@ -148,10 +148,11 @@ fn decodes_resamples_and_seeks_color_bars_sine_mp4() {
 
     let mut prev_pts = -1.0_f64;
     for vf in &video_frames {
-        assert_eq!(vf.width, 160);
-        assert_eq!(vf.height, 120);
-        assert_eq!(vf.rgba.len(), 160 * 120 * 4);
-        assert!(vf.rgba.iter().any(|&b| b != 0), "frame pixels all zero");
+        assert_eq!(vf.width, 320);
+        assert_eq!(vf.height, 240);
+        assert_eq!(vf.layout.format, VideoPixelFormat::Yuv420p);
+        assert_eq!(vf.data.len(), 320 * 240 * 3 / 2);
+        assert!(vf.data.iter().any(|&b| b != 0), "frame pixels all zero");
         assert!(
             vf.pts_sec >= prev_pts - 1e-6,
             "non-monotonic PTS: {} < {}",
@@ -199,9 +200,10 @@ fn decodes_resamples_and_seeks_color_bars_sine_mp4() {
         "seek landed too far from 1.0 s: {pts}"
     );
     let published = frame_rx.poll_latest().expect("published frame after seek");
-    assert_eq!(published.width, 160);
-    assert_eq!(published.height, 120);
-    assert_eq!(published.rgba.len(), 160 * 120 * 4);
+    assert_eq!(published.width, 320);
+    assert_eq!(published.height, 240);
+    assert_eq!(published.layout.format, VideoPixelFormat::Yuv420p);
+    assert!(published.has_valid_data());
 }
 
 #[test]
@@ -289,7 +291,8 @@ fn worker_delivers_frames_and_audio_end_to_end() {
         {
             assert_eq!(frame.width, 320);
             assert_eq!(frame.height, 240);
-            assert_eq!(frame.rgba.len(), 320 * 240 * 4);
+            assert_eq!(frame.layout.format, VideoPixelFormat::Yuv420p);
+            assert!(frame.has_valid_data());
             got_frame = true;
         }
         while let Ok(sample) = audio_rx.pop() {
@@ -420,7 +423,7 @@ fn budgeted_decode_preserves_video_frames_while_advancing_audio() {
             );
             prev_v_pts = vf.pts_sec;
             total_video_frames += 1;
-            recycle.push(vf.rgba);
+            recycle.push(vf.data);
         }
         if !more {
             break;
@@ -672,4 +675,138 @@ fn live_playhead_interpolates_while_playing_and_freezes_when_paused() {
         (paused - 2.025).abs() < 1e-12,
         "expected paused playhead frozen at 2.025, got {paused}"
     );
+}
+
+#[test]
+fn falls_back_to_swscale_rgba8_for_yuv422p_and_oversized_gpu_limits() {
+    let dir = TempDirGuard::new("swscale_fallback");
+    let yuv420_mp4 = dir.path().join("bars_420.mp4");
+    synthesize_video_only_mp4(&yuv420_mp4);
+
+    // Lower `max_gpu_texture_dim` below native 320x240 -> triggers bounded `swscale` RGBA8.
+    let rate_48k = SampleRate::new(48_000).unwrap();
+    let mut dec = MediaDecoder::open(&yuv420_mp4, rate_48k, (256, 256)).expect("open mp4");
+    dec.set_max_gpu_texture_dim(256);
+
+    let mut vframes = Vec::new();
+    let mut recycle = Vec::new();
+    let mut achunks = Vec::new();
+    while vframes.is_empty()
+        && dec
+            .decode_next_batch(&mut vframes, &mut recycle, &mut achunks)
+            .expect("decode with lowered gpu limit")
+    {}
+    let scaled = vframes.first().expect("decoded scaled fallback frame");
+    assert_eq!(scaled.layout.format, VideoPixelFormat::Rgba8);
+    assert!(scaled.width <= 256 && scaled.height <= 256);
+    assert_eq!(
+        scaled.data.len(),
+        (scaled.width as usize) * (scaled.height as usize) * 4
+    );
+
+    // Synthesize a 4:2:2 rawvideo/ffv1 AVI or libx264 4:2:2 stream -> rare pixel format fallback.
+    let yuv422_mkv = dir.path().join("bars_422.mkv");
+    let ffmpeg = find_ffmpeg_cli();
+    let status = Command::new(&ffmpeg)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=0.4:size=160x120:rate=15",
+            "-an",
+            "-c:v",
+            "ffv1",
+            "-pix_fmt",
+            "yuv422p",
+        ])
+        .arg(&yuv422_mkv)
+        .status()
+        .expect("run ffmpeg for yuv422p mkv");
+    assert!(status.success(), "ffmpeg 4:2:2 generation failed");
+
+    let mut dec422 = MediaDecoder::open(&yuv422_mkv, rate_48k, (160, 120)).expect("open 422 mkv");
+    vframes.clear();
+    while vframes.is_empty()
+        && dec422
+            .decode_next_batch(&mut vframes, &mut recycle, &mut achunks)
+            .expect("decode 422 mkv")
+    {}
+    let f422 = vframes.first().expect("decoded 4:2:2 fallback frame");
+    assert_eq!(f422.layout.format, VideoPixelFormat::Rgba8);
+    assert_eq!(f422.width, 160);
+    assert_eq!(f422.height, 120);
+    assert_eq!(f422.data.len(), 160 * 120 * 4);
+}
+
+#[test]
+fn hw_decode_h264_stages_cpu_frames_survives_rapid_scrubs_and_sw_fallback_works() {
+    let dir = TempDirGuard::new("hw_decode_h264");
+    let mp4 = dir.path().join("h264_scrub.mp4");
+    synthesize_chunked_mp4(&mp4, 2.0, 320, 240);
+
+    let rate_48k = SampleRate::new(48_000).unwrap();
+
+    // 1. HW-preferred open (D3D11VA on Windows when available, otherwise clean SW fallback).
+    let mut hw_dec = MediaDecoder::open(&mp4, rate_48k, (320, 240)).expect("open h264 mp4");
+    let mut vframes = Vec::new();
+    let mut recycle = Vec::new();
+    let mut achunks = Vec::new();
+    while vframes.is_empty()
+        && hw_dec
+            .decode_next_batch(&mut vframes, &mut recycle, &mut achunks)
+            .expect("decode hw batch")
+    {}
+    let first = vframes.first().expect("decoded first h264 frame");
+    assert_eq!(first.width, 320);
+    assert_eq!(first.height, 240);
+    assert!(
+        matches!(
+            first.layout.format,
+            VideoPixelFormat::Nv12 | VideoPixelFormat::Yuv420p | VideoPixelFormat::P010
+        ),
+        "unexpected staged format {:?}",
+        first.layout.format
+    );
+    assert!(first.data.iter().any(|&b| b != 0), "staged pixels all zero");
+
+    // 2. Perform 24 rapid seeks across timestamps > D3D11 extra_hw_frames pool size (8)
+    // to prove `av_hwframe_transfer_data` + `av_frame_unref` never exhaust HW surfaces.
+    let (mut frame_pub, mut frame_rx) = create_frame_channel();
+    for i in 0..24_u32 {
+        let target_sec = (f64::from(i % 8) * 0.22).min(1.8);
+        let mut audio_out = Vec::new();
+        let landed = hw_dec
+            .seek_and_land(
+                Seconds::clamped(target_sec),
+                TimelineEpoch::INITIAL.next(),
+                false,
+                &mut frame_pub,
+                &mut audio_out,
+                &mut recycle,
+            )
+            .expect("rapid hw seek");
+        assert!(landed.is_some(), "seek {i} at {target_sec}s returned None");
+        let published = frame_rx.poll_latest().expect("published scrubbed frame");
+        assert_eq!(published.width, 320);
+        assert_eq!(published.height, 240);
+        assert!(published.has_valid_data());
+    }
+
+    // 3. Forced software decode yields identical dimensions via YUV420P without HW context.
+    let mut sw_dec =
+        MediaDecoder::open_with_hw(&mp4, rate_48k, (320, 240), false).expect("open sw h264");
+    assert_eq!(sw_dec.hw_backend(), None);
+    vframes.clear();
+    while vframes.is_empty()
+        && sw_dec
+            .decode_next_batch(&mut vframes, &mut recycle, &mut achunks)
+            .expect("decode sw batch")
+    {}
+    let sw_first = vframes.first().expect("decoded sw h264 frame");
+    assert_eq!(sw_first.layout.format, VideoPixelFormat::Yuv420p);
+    assert_eq!(sw_first.width, 320);
+    assert_eq!(sw_first.height, 240);
 }

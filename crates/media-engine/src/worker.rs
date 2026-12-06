@@ -4,7 +4,9 @@ use crate::decoder::{
     DecodedAudioChunk, DecodedVideoBuffer, MediaDecoder, MediaMetadata, recycle_buffer,
 };
 use crate::error::MediaError;
-use crate::frame_pool::{FramePublisher, FrameReceiver, create_frame_channel};
+use crate::frame_pool::{
+    DEFAULT_MAX_GPU_TEXTURE_DIM, FramePublisher, FrameReceiver, create_frame_channel,
+};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded};
 use parking_lot::RwLock;
 use std::collections::VecDeque;
@@ -275,13 +277,15 @@ pub enum MediaCommand {
     Unload,
     /// Reconfigure target resampler sample rate.
     SetHostSampleRate(SampleRate),
-    /// Update viewport scaling bounds.
+    /// Update viewport scaling bounds for fallback `swscale` RGBA frames.
     SetViewportHint {
         /// Target viewport width in physical pixels.
         width: u32,
         /// Target viewport height in physical pixels.
         height: u32,
     },
+    /// Update GPU `max_texture_dimension_2d` limit before `swscale` fallback triggers.
+    SetMaxGpuTextureDim(u32),
     /// Gracefully shut down the worker thread.
     Shutdown,
 }
@@ -328,6 +332,7 @@ impl MediaEngine {
             repaint_cb,
             host_sample_rate,
             viewport_hint: (800, 500),
+            max_gpu_texture_dim: DEFAULT_MAX_GPU_TEXTURE_DIM,
         };
 
         let handle = thread::Builder::new()
@@ -420,7 +425,7 @@ impl WorkerState {
 
     fn clear_queues(&mut self) {
         while let Some(frame) = self.video_queue.pop_front() {
-            recycle_buffer(&mut self.video_recycle, frame.rgba);
+            recycle_buffer(&mut self.video_recycle, frame.data);
         }
         self.audio_staging.clear();
     }
@@ -450,6 +455,7 @@ struct WorkerContext {
     repaint_cb: Option<RepaintCallback>,
     host_sample_rate: SampleRate,
     viewport_hint: (u32, u32),
+    max_gpu_texture_dim: u32,
 }
 
 impl WorkerContext {
@@ -734,6 +740,13 @@ impl WorkerContext {
             MediaCommand::SetViewportHint { width, height } => {
                 self.apply_viewport_hint(width, height, state);
             }
+            MediaCommand::SetMaxGpuTextureDim(max_dim) => {
+                let clamped = max_dim.max(256);
+                self.max_gpu_texture_dim = clamped;
+                if let Some(dec) = &mut state.decoder {
+                    dec.set_max_gpu_texture_dim(clamped);
+                }
+            }
             MediaCommand::SetHostSampleRate(rate) => {
                 self.host_sample_rate = rate;
                 if let Some(dec) = &mut state.decoder {
@@ -757,6 +770,7 @@ impl WorkerContext {
 
                 match MediaDecoder::open(&path, self.host_sample_rate, self.viewport_hint) {
                     Ok(mut dec) => {
+                        dec.set_max_gpu_texture_dim(self.max_gpu_texture_dim);
                         let meta = dec.metadata().clone();
                         self.playback_target.publish_media_loaded(meta.duration);
                         self.set_status(MediaStatus::Ready { metadata: meta });
@@ -827,17 +841,18 @@ impl WorkerContext {
                 .is_some_and(|next| next.pts_sec <= live_playhead + VIDEO_PRESENT_AHEAD_SEC);
             if !next_also_due {
                 let mut frame = frame;
-                self.frame_pub.swap_frame(
+                self.frame_pub.swap_video_frame(
                     frame.width,
                     frame.height,
                     frame.pts_sec,
                     snap.epoch,
-                    &mut frame.rgba,
+                    frame.layout,
+                    &mut frame.data,
                 );
                 presented = true;
-                recycle_buffer(&mut state.video_recycle, frame.rgba);
+                recycle_buffer(&mut state.video_recycle, frame.data);
             } else {
-                recycle_buffer(&mut state.video_recycle, frame.rgba);
+                recycle_buffer(&mut state.video_recycle, frame.data);
             }
         }
         if presented {
