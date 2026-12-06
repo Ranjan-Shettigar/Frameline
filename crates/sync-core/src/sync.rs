@@ -277,6 +277,18 @@ impl SyncController {
         self.free_play_needs_seek = true;
     }
 
+    /// Forces a fresh seek and increments [`TimelineEpoch`] on the next block without clearing
+    /// loaded media duration or Free-Play trim markers.
+    pub fn invalidate_seek_state(&mut self) {
+        self.epoch = self.epoch.next();
+        self.needs_initial_seek = true;
+        self.was_playing = false;
+        self.in_preroll = false;
+        self.expected_daw_pos = None;
+        self.last_paused_seek_pos = None;
+        self.free_play_needs_seek = true;
+    }
+
     /// Switches between [`PlaybackMode::DawSync`] and [`PlaybackMode::FreePlay`].
     ///
     /// Returns `Some(SyncAction)` when switching mode triggers an immediate seek or

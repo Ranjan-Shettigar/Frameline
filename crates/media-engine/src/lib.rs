@@ -16,6 +16,6 @@ pub use frame_pool::{
 };
 pub use runtime_loader::{ensure_ffmpeg_loaded, is_ffmpeg_loaded};
 pub use worker::{
-    AtomicPlaybackTarget, AudioFrame, MediaCommand, MediaEngine, MediaStatus,
+    AtomicPlaybackTarget, AudioFrame, MediaCommand, MediaEngine, MediaStatus, MediaWakeHandle,
     PlaybackTargetSnapshot, RepaintCallback,
 };

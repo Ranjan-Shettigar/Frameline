@@ -48,3 +48,4 @@ strip = "symbols"
 
 [patch.crates-io]
 egui-baseview = { path = "patches/egui-baseview" }
+nice-plug = { path = "patches/nice-plug" }

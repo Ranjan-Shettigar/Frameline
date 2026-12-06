@@ -2945,7 +2945,10 @@ fn format_time_ms(sec: f64) -> String {
     } else {
         0.0
     };
-    let total_ms = (clamped * 1000.0).round() as u64;
+    // Truncate fractional milliseconds toward zero (with a 1 ns guard against IEEE-754
+    // representation like `122.99999999999999`) so displayed timestamps match FL Studio
+    // and Fruity Video Player (e.g., 64 beats @ 140 BPM = `27.4285714s` -> `00:27.428`).
+    let total_ms = (clamped * 1000.0 + 1e-6).floor() as u64;
     let mins = total_ms / 60_000;
     let secs = (total_ms / 1_000) % 60;
     let ms = total_ms % 1_000;
@@ -3088,5 +3091,16 @@ mod tests {
         let d2 = step_host_size_sync(d1.next_state, Some(((800, 500), (1000, 625))), target, 1.25);
         assert_eq!(d2.next_state, HostSizeSync::Idle);
         assert_eq!(d2.inner_size_cmd, Some(Vec2::new(640.0, 400.0)));
+    }
+
+    #[test]
+    fn format_time_ms_truncates_to_match_fl_studio_and_preserves_exact_ms() {
+        // 64 beats @ 140 BPM = 27.4285714...s -> Fruity Video Player displays 00:27.428.
+        let fl_beat_64 = 64.0 * (60.0 / 140.0);
+        assert_eq!(format_time_ms(fl_beat_64), "00:27.428");
+        assert_eq!(format_time_ms(0.123), "00:00.123");
+        assert_eq!(format_time_ms(0.029), "00:00.029");
+        assert_eq!(format_time_ms(0.0), "00:00.000");
+        assert_eq!(format_time_ms(-1.0), "00:00.000");
     }
 }

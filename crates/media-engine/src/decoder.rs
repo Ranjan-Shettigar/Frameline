@@ -78,6 +78,7 @@ pub struct DecodedAudioChunk {
 struct AudioStreamState {
     stream_index: usize,
     time_base: Rational,
+    seek_preroll_sec: f64,
     decoder: decoder::Audio,
     resampler: Option<resampling::Context>,
     decoded_frame: frame::Audio,
@@ -208,6 +209,14 @@ impl MediaDecoder {
         let audio = if let Some(audio_stream) = input.streams().best(Type::Audio) {
             let audio_stream_index = audio_stream.index();
             let audio_time_base = audio_stream.time_base();
+            // SAFETY: `audio_stream.as_ptr()` is a valid `AVStream` borrowed from `input`.
+            let raw_par = unsafe { (*audio_stream.as_ptr()).codecpar };
+            let preroll_samples = if !raw_par.is_null() {
+                // SAFETY: `raw_par` is non-null and owned by `audio_stream`.
+                unsafe { (*raw_par).seek_preroll }.max(0)
+            } else {
+                0
+            };
             let mut audio_ctx = codec::context::Context::from_parameters(audio_stream.parameters())
                 .map_err(|source| MediaError::UnsupportedOrCorruptStream {
                     context: "audio codec context",
@@ -228,9 +237,12 @@ impl MediaDecoder {
                     source: ffmpeg_next::Error::InvalidData,
                 });
             }
+            let seek_preroll_sec =
+                (f64::from(preroll_samples) / f64::from(audio_decoder.rate().max(1))).max(0.050);
             Some(AudioStreamState {
                 stream_index: audio_stream_index,
                 time_base: audio_time_base,
+                seek_preroll_sec,
                 decoder: audio_decoder,
                 resampler: None,
                 decoded_frame: frame::Audio::empty(),
@@ -316,6 +328,13 @@ impl MediaDecoder {
         self.reached_eof
     }
 
+    /// Returns `true` if there is no audio stream or all audio packets and resampler state
+    /// have been drained after container EOF.
+    pub fn is_audio_eof(&self) -> bool {
+        self.audio.is_none()
+            || (self.demux_eof && self.pending_audio_packets.is_empty() && self.sent_audio_eof)
+    }
+
     /// Returns `true` if the container still has unconsumed audio packets to demux/drain.
     pub fn can_demux_audio_ahead(&self) -> bool {
         self.audio.is_some()
@@ -381,15 +400,49 @@ impl MediaDecoder {
     ///
     /// Returns [`MediaError::SeekFailed`] if FFmpeg refuses to seek the stream.
     pub fn seek(&mut self, target: Seconds) -> Result<(), MediaError> {
-        let ts_us = ((target.as_f64() + self.stream_start_sec) * f64::from(ffi::AV_TIME_BASE))
-            .round() as i64;
-        if let Err(primary_err) = self.input.seek(ts_us, ..ts_us.saturating_add(1)) {
-            self.input
-                .seek(ts_us, ..)
-                .map_err(|_| MediaError::SeekFailed {
-                    target_sec: target.as_f64(),
-                    source: primary_err,
-                })?;
+        // Near t = 0, seek the audio stream slightly negative so MP4/MOV/AAC containers include
+        // negative-PTS priming frames (e.g. pts = -1024) required to warm up the MDCT window.
+        let seek_preroll_audio = self.audio.as_ref().and_then(|audio| {
+            (target.as_f64() <= audio.seek_preroll_sec).then_some((
+                audio.stream_index,
+                audio.time_base,
+                audio.seek_preroll_sec,
+            ))
+        });
+        let audio_seek_ok = if let Some((stream_idx, time_base, preroll_sec)) = seek_preroll_audio {
+            let tb_num = f64::from(time_base.numerator());
+            let tb_den = f64::from(time_base.denominator());
+            let start_audio_ts = if tb_num > 0.0 && tb_den > 0.0 {
+                ((self.stream_start_sec - preroll_sec) * tb_den / tb_num).floor() as i64
+            } else {
+                i64::MIN
+            };
+            // SAFETY: `self.input.as_mut_ptr()` is a valid opened `AVFormatContext` and
+            // `stream_idx` is a valid audio stream index within it.
+            let seek_rc = unsafe {
+                ffi::av_seek_frame(
+                    self.input.as_mut_ptr(),
+                    stream_idx as i32,
+                    start_audio_ts,
+                    ffi::AVSEEK_FLAG_BACKWARD,
+                )
+            };
+            seek_rc >= 0
+        } else {
+            false
+        };
+
+        if !audio_seek_ok {
+            let ts_us = ((target.as_f64() + self.stream_start_sec) * f64::from(ffi::AV_TIME_BASE))
+                .round() as i64;
+            if let Err(primary_err) = self.input.seek(ts_us, ..ts_us.saturating_add(1)) {
+                self.input
+                    .seek(ts_us, ..)
+                    .map_err(|_| MediaError::SeekFailed {
+                        target_sec: target.as_f64(),
+                        source: primary_err,
+                    })?;
+            }
         }
 
         self.video_decoder.flush();
@@ -724,6 +777,95 @@ impl MediaDecoder {
             min_video_pts_sec,
             max_video_frames,
         )
+    }
+
+    /// Demuxes and decodes only audio packets into `audio_out`, dropping video packets cleanly.
+    ///
+    /// Used during offline DAW bounces (`ProcessMode::Offline`) so faster-than-real-time audio
+    /// exports never stall on unnecessary video decoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MediaError`] on demux, audio decoder, or resampler failures.
+    pub fn decode_next_audio_only_batch(
+        &mut self,
+        audio_out: &mut Vec<DecodedAudioChunk>,
+    ) -> Result<bool, MediaError> {
+        if self.is_audio_eof() {
+            return Ok(false);
+        }
+
+        // Discard queued compressed video packets so memory stays bounded during long offline renders.
+        self.pending_video_packets.clear();
+
+        let initial_a = audio_out.len();
+
+        if !self.pending_audio_packets.is_empty() {
+            let mut steps = 0_usize;
+            while steps < AUDIO_AHEAD_MAX_PACKETS_PER_BATCH {
+                let Some(pkt) = self.pending_audio_packets.pop_front() else {
+                    break;
+                };
+                self.send_and_drain_audio_packet(&pkt, Some(audio_out))?;
+                steps += 1;
+            }
+        }
+
+        if self.demux_eof && self.pending_audio_packets.is_empty() && !self.sent_audio_eof {
+            self.sent_audio_eof = true;
+            if let Some(audio) = &mut self.audio {
+                let _ = audio.decoder.send_eof();
+            }
+            self.drain_audio_frames(Some(audio_out))?;
+            self.flush_audio_resampler(Some(audio_out))?;
+            self.update_reached_eof();
+            return Ok(false);
+        }
+
+        for _ in 0..AUDIO_AHEAD_MAX_PACKETS_PER_BATCH {
+            if self.demux_eof {
+                break;
+            }
+
+            let mut packet = Packet::empty();
+            match packet.read(&mut self.input) {
+                Ok(()) => {
+                    let stream_idx = packet.stream();
+                    if self
+                        .audio
+                        .as_ref()
+                        .is_some_and(|a| a.stream_index == stream_idx)
+                    {
+                        self.send_and_drain_audio_packet(&packet, Some(audio_out))?;
+                    }
+                }
+                Err(ffmpeg_next::Error::Eof) => {
+                    self.demux_eof = true;
+                    if self.pending_audio_packets.is_empty() && !self.sent_audio_eof {
+                        self.sent_audio_eof = true;
+                        if let Some(audio) = &mut self.audio {
+                            let _ = audio.decoder.send_eof();
+                        }
+                        self.drain_audio_frames(Some(audio_out))?;
+                        self.flush_audio_resampler(Some(audio_out))?;
+                    }
+                    break;
+                }
+                Err(source) => {
+                    return Err(MediaError::DecodeFailed {
+                        context: "reading packet",
+                        source,
+                    });
+                }
+            }
+
+            if audio_out.len() > initial_a {
+                break;
+            }
+        }
+
+        self.update_reached_eof();
+        Ok(!self.is_audio_eof())
     }
 
     fn update_reached_eof(&mut self) {
@@ -1144,7 +1286,6 @@ impl MediaDecoder {
                         .or_else(|| audio.decoded_frame.pts())
                         .map_or(0.0, |ts| ticks_to_seconds(ts, audio.time_base))
                         - self.stream_start_sec;
-                    let frame_pts = frame_pts.max(0.0);
 
                     let src_fmt = audio.decoded_frame.format();
                     if src_fmt == Sample::None {
@@ -1195,6 +1336,10 @@ impl MediaDecoder {
                         continue;
                     };
 
+                    let pre_delay_samples = resampler.delay().map_or(0, |d| d.output.max(0));
+                    let out_pts =
+                        frame_pts - (pre_delay_samples as f64) / self.host_sample_rate.as_f64();
+
                     let dst_cap = ((audio.decoded_frame.samples() as u64
                         * u64::from(self.host_sample_rate.as_u32()))
                     .div_ceil(u64::from(src_rate.max(1)))
@@ -1210,7 +1355,7 @@ impl MediaDecoder {
 
                     push_resampled_audio_frame(
                         &out_frame,
-                        frame_pts,
+                        out_pts,
                         self.host_sample_rate,
                         &mut self.audio_trim_before_sec,
                         &mut self.next_audio_pts_samples,
@@ -1256,7 +1401,10 @@ impl MediaDecoder {
             if flush_frame.samples() == 0 {
                 break;
             }
-            let tail_pts = self.metadata.duration.map_or(0.0, Seconds::as_f64);
+            let tail_pts = self
+                .next_audio_pts_samples
+                .map(|s| s as f64 / self.host_sample_rate.as_f64())
+                .unwrap_or_else(|| self.metadata.duration.map_or(0.0, Seconds::as_f64));
             push_resampled_audio_frame(
                 &flush_frame,
                 tail_pts,
@@ -1269,7 +1417,10 @@ impl MediaDecoder {
                 frame::Audio::new(Sample::F32(SampleType::Packed), 2048, ChannelLayout::STEREO);
         }
         if flush_frame.samples() > 0 {
-            let tail_pts = self.metadata.duration.map_or(0.0, Seconds::as_f64);
+            let tail_pts = self
+                .next_audio_pts_samples
+                .map(|s| s as f64 / self.host_sample_rate.as_f64())
+                .unwrap_or_else(|| self.metadata.duration.map_or(0.0, Seconds::as_f64));
             push_resampled_audio_frame(
                 &flush_frame,
                 tail_pts,
@@ -1445,7 +1596,8 @@ fn push_resampled_audio_frame(
     let mut skip_frames = 0_usize;
     let mut chunk_pts = frame_pts;
 
-    if let Some(target_sec) = *trim_before_sec {
+    let effective_trim = trim_before_sec.or_else(|| (frame_pts < 0.0).then_some(0.0));
+    if let Some(target_sec) = effective_trim {
         if frame_pts + frame_dur_sec <= target_sec {
             return;
         }
@@ -1456,7 +1608,7 @@ fn push_resampled_audio_frame(
             skip_frames = skip_frames.min(total_stereo_frames);
             chunk_pts = target_sec;
         }
-        if skip_frames < total_stereo_frames {
+        if trim_before_sec.is_some() && skip_frames < total_stereo_frames {
             *trim_before_sec = None;
         }
     }

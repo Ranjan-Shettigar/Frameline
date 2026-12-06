@@ -810,3 +810,152 @@ fn hw_decode_h264_stages_cpu_frames_survives_rapid_scrubs_and_sw_fallback_works(
     assert_eq!(sw_first.width, 320);
     assert_eq!(sw_first.height, 240);
 }
+
+fn flatten_audio_chunks_from_zero(
+    chunks: &[video_player_media::DecodedAudioChunk],
+) -> Vec<(f32, f32)> {
+    let mut out = Vec::new();
+    for chunk in chunks {
+        if out.is_empty() {
+            assert_eq!(
+                chunk.start_sample, 0,
+                "expected first audio chunk to start at sample 0, got {}",
+                chunk.start_sample
+            );
+        } else {
+            assert_eq!(
+                chunk.start_sample,
+                out.len() as i64,
+                "audio chunk gap/overlap at sample {}: expected {}, got {}",
+                out.len(),
+                out.len(),
+                chunk.start_sample
+            );
+        }
+        let (pairs, _) = chunk.stereo_samples.as_chunks::<2>();
+        for &[l, r] in pairs {
+            out.push((l, r));
+        }
+    }
+    out
+}
+
+#[test]
+fn seek_to_zero_preserves_aac_priming_samples_from_sample_zero() {
+    let dir = TempDirGuard::new("aac_priming_seek_zero");
+    let mp4 = dir.path().join("aac_priming.mp4");
+    synthesize_color_bars_sine_mp4(&mp4);
+
+    let rate_44k = SampleRate::new(44_100).unwrap();
+
+    // 1. Fresh sequential decode (no seek) provides exact ground truth with priming intact.
+    let mut fresh_dec = MediaDecoder::open(&mp4, rate_44k, (320, 240)).expect("open fresh mp4");
+    let mut fresh_chunks = Vec::new();
+    while fresh_dec
+        .decode_next_audio_only_batch(&mut fresh_chunks)
+        .expect("decode fresh audio batch")
+    {}
+    let fresh_samples = flatten_audio_chunks_from_zero(&fresh_chunks);
+    assert!(
+        fresh_samples.len() >= 80_000,
+        "expected ~88,200 samples, got {}",
+        fresh_samples.len()
+    );
+
+    // 2. Decode partway into the file so decoder MDCT memory is non-zero, then seek(0.0).
+    let mut seek_dec = MediaDecoder::open(&mp4, rate_44k, (320, 240)).expect("open seek mp4");
+    let mut warmup_v = Vec::new();
+    let mut recycle = Vec::new();
+    let mut warmup_a = Vec::new();
+    for _ in 0..8 {
+        if !seek_dec
+            .decode_next_batch(&mut warmup_v, &mut recycle, &mut warmup_a)
+            .expect("warmup decode")
+        {
+            break;
+        }
+        for vf in warmup_v.drain(..) {
+            seek_dec_recycle_unused(&mut recycle, vf.data);
+        }
+    }
+    assert!(
+        !warmup_a.is_empty(),
+        "expected warmup decode to produce audio before seek(0.0)"
+    );
+
+    let (mut frame_pub, _frame_rx) = create_frame_channel();
+    let mut seek_a = Vec::new();
+    let landed = seek_dec
+        .seek_and_land(
+            Seconds::ZERO,
+            TimelineEpoch::INITIAL.next(),
+            true,
+            &mut frame_pub,
+            &mut seek_a,
+            &mut recycle,
+        )
+        .expect("seek_and_land(0.0)");
+    assert!(landed.is_some(), "expected landed frame at t=0.0");
+
+    let mut rewound_v = Vec::new();
+    while seek_dec
+        .decode_next_batch(&mut rewound_v, &mut recycle, &mut seek_a)
+        .expect("decode after seek(0.0)")
+    {
+        for vf in rewound_v.drain(..) {
+            seek_dec_recycle_unused(&mut recycle, vf.data);
+        }
+    }
+    let rewound_samples = flatten_audio_chunks_from_zero(&seek_a);
+    assert_eq!(
+        rewound_samples.len(),
+        fresh_samples.len(),
+        "seek(0.0) changed total sample count"
+    );
+
+    // Verify priming region (0..576) and full clip match fresh decode bit-tightly.
+    let mut max_diff_start = 0.0_f32;
+    let mut max_diff_full = 0.0_f32;
+    for (idx, (&(fl, fr), &(rl, rr))) in
+        fresh_samples.iter().zip(rewound_samples.iter()).enumerate()
+    {
+        let diff = (fl - rl).abs().max((fr - rr).abs());
+        if idx < 2_048 {
+            max_diff_start = max_diff_start.max(diff);
+        }
+        max_diff_full = max_diff_full.max(diff);
+    }
+    assert!(
+        max_diff_start < 1e-4,
+        "priming window 0..2048 mismatched fresh decode after seek(0.0): max_diff={max_diff_start}"
+    );
+    assert!(
+        max_diff_full < 1e-4,
+        "full clip mismatched fresh decode after seek(0.0): max_diff={max_diff_full}"
+    );
+
+    // 3. Rewind again via seek(0.0) and drain with offline audio-only path.
+    seek_dec
+        .seek(Seconds::ZERO)
+        .expect("seek(0.0) for audio-only");
+    let mut audio_only_chunks = Vec::new();
+    while seek_dec
+        .decode_next_audio_only_batch(&mut audio_only_chunks)
+        .expect("audio-only decode batch")
+    {}
+    let audio_only_samples = flatten_audio_chunks_from_zero(&audio_only_chunks);
+    assert_eq!(audio_only_samples.len(), fresh_samples.len());
+    let max_diff_audio_only = fresh_samples
+        .iter()
+        .zip(audio_only_samples.iter())
+        .map(|(&(fl, fr), &(al, ar))| (fl - al).abs().max((fr - ar).abs()))
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_diff_audio_only < 1e-4,
+        "audio-only offline batch decode mismatched fresh decode: max_diff={max_diff_audio_only}"
+    );
+}
+
+fn seek_dec_recycle_unused(pool: &mut Vec<Vec<u8>>, buf: Vec<u8>) {
+    video_player_media::decoder::recycle_buffer(pool, buf);
+}

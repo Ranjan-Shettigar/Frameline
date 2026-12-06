@@ -6,11 +6,16 @@ use video_player_sync::{SampleRate, TimelineEpoch};
 
 const DECLICK_TIME_SEC: f64 = 0.005;
 const SYNC_TOLERANCE_SEC: f64 = 0.025;
+/// Small lookahead jitter tolerance (samples) so minor DAW PPQ rounding never triggers a glitch,
+/// while future audio (`> 4` samples ahead) waits cleanly until the timeline reaches it.
+const FUTURE_JITTER_TOLERANCE_SAMPLES: i64 = 4;
 const FLOOR_SILENCE_DB: f32 = -59.99;
 const MAX_PER_SAMPLE_EPOCH_SKIP: usize = 32;
 const MAX_BLOCK_FAST_FORWARD: usize = 32_768;
 /// Frames that must be queued again after an underrun before audio fades back in.
 const REBUFFER_MIN_FRAMES: usize = 128;
+/// Peak level at sample 0 considered a clean zero-crossing start not needing a fade-in ramp.
+const CLEAN_START_ZERO_CROSSING_THRESHOLD: f32 = 0.02;
 
 /// Outcome of looking for the next audio frame due at a given timeline sample.
 enum NextFrame {
@@ -31,6 +36,8 @@ pub struct AudioOutputEngine {
     last_r: f32,
     sync_tolerance_samples: i64,
     rebuffer_pending: bool,
+    offline_mode: bool,
+    was_muted: bool,
     last_epoch: u64,
 }
 
@@ -44,12 +51,25 @@ impl AudioOutputEngine {
             last_r: 0.0,
             sync_tolerance_samples: 1_200,
             rebuffer_pending: false,
+            offline_mode: false,
+            was_muted: false,
             last_epoch: 0,
         };
         if let Some(rate) = SampleRate::new(48_000) {
             engine.configure(rate);
         }
         engine
+    }
+
+    /// Configures whether the engine is rendering in offline DAW bounce mode.
+    pub fn set_offline_mode(&mut self, offline: bool) {
+        self.offline_mode = offline;
+    }
+
+    /// Returns the timeline sample-alignment tolerance window for the configured sample rate.
+    #[inline]
+    pub fn sync_tolerance_samples(&self) -> i64 {
+        self.sync_tolerance_samples
     }
 
     /// Updates the ~5 ms de-click ramp and ~25 ms sync tolerance for `sample_rate`.
@@ -66,6 +86,7 @@ impl AudioOutputEngine {
         self.last_l = 0.0;
         self.last_r = 0.0;
         self.rebuffer_pending = false;
+        self.was_muted = false;
         self.last_epoch = 0;
     }
 
@@ -204,7 +225,7 @@ impl AudioOutputEngine {
                     rx,
                     epoch_raw,
                     target_sample.saturating_sub(self.sync_tolerance_samples),
-                    target_sample.saturating_add(self.sync_tolerance_samples),
+                    target_sample.saturating_add(FUTURE_JITTER_TOLERANCE_SAMPLES),
                 ) {
                     NextFrame::Frame(frame) => next_frame = Some(frame),
                     NextFrame::NotYet => {}
@@ -217,7 +238,21 @@ impl AudioOutputEngine {
                 }
             }
 
+            let bypass_fade_in = self.ramp_gain == 0.0
+                && !self.rebuffer_pending
+                && !muted
+                && next_frame.is_some_and(|frame| {
+                    (self.offline_mode && !self.was_muted)
+                        || (target_sample == 0
+                            && frame.l.abs().max(frame.r.abs())
+                                < CLEAN_START_ZERO_CROSSING_THRESHOLD)
+                });
+            if bypass_fade_in {
+                self.ramp_gain = 1.0;
+            }
+
             let (l, r) = self.step_frame(next_frame, muted, lin_gain);
+            self.was_muted = muted;
             write(i, l, r);
         }
     }
@@ -298,16 +333,13 @@ fn align_ring_to_playhead(
     let min_pts = playhead_samples.saturating_sub(sync_tolerance_samples);
     fast_forward_late(rx, active_epoch, min_pts);
 
-    const STARTUP_MIN_LOOKAHEAD_FRAMES: usize = 512;
     if re_sync
         && let Ok(head) = rx.peek()
         && head.epoch == active_epoch
         && head.pts_samples < playhead_samples
     {
         let behind = (playhead_samples - head.pts_samples) as usize;
-        if rx.slots()
-            >= behind.saturating_add(REBUFFER_MIN_FRAMES.max(STARTUP_MIN_LOOKAHEAD_FRAMES))
-        {
+        if rx.slots() >= behind.saturating_add(REBUFFER_MIN_FRAMES) {
             fast_forward_late(rx, active_epoch, playhead_samples);
         }
     }

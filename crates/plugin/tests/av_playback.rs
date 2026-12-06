@@ -454,3 +454,337 @@ fn plugin_branding_matches_frameline_and_drop_in() {
     assert_eq!(VideoPlayerPlugin::CLAP_ID, "com.drop-in.frameline");
     assert_eq!(VideoPlayerPlugin::VST3_CLASS_ID, *b"DropInFrameline1");
 }
+
+#[test]
+fn audio_output_engine_holds_sub_ms_future_audio_and_tolerates_tiny_ppq_jitter() {
+    let rate = SampleRate::new(48_000).unwrap();
+    let params = VideoPlayerParams::default();
+    let (mut tx, mut rx) = rtrb::RingBuffer::<video_player_media::AudioFrame>::new(2_048);
+    let epoch = TimelineEpoch::INITIAL.next();
+
+    // Queue audio starting 24 samples (~0.5 ms) ahead of playhead `0`.
+    for pts in 24..600_i64 {
+        tx.push(video_player_media::AudioFrame {
+            l: 0.8,
+            r: -0.8,
+            epoch: epoch.as_u64(),
+            pts_samples: pts,
+        })
+        .expect("ring push");
+    }
+
+    let mut engine = AudioOutputEngine::new();
+    engine.configure(rate);
+
+    let mut l = vec![0.0_f32; 256];
+    let mut r = vec![0.0_f32; 256];
+    engine.render_stereo(
+        &mut l,
+        &mut r,
+        Some(&mut rx),
+        epoch,
+        true,
+        0,
+        &params.video_gain_db,
+        false,
+    );
+
+    // Samples 0..20 (`24 - 4` future tolerance) must stay silent instead of playing 0.5 ms early.
+    assert!(
+        l[..20].iter().all(|&s| s == 0.0) && r[..20].iter().all(|&s| s == 0.0),
+        "future audio played early instead of waiting for timeline alignment"
+    );
+    assert!(
+        l[255] > 0.5 && r[255] < -0.5,
+        "aligned audio should play cleanly once timeline catches up"
+    );
+
+    // Subsequent block with -2 samples of DAW PPQ rounding jitter plays continuously without gaps.
+    let next_head = rx.peek().expect("next sample queued").pts_samples;
+    engine.render_stereo(
+        &mut l[..64],
+        &mut r[..64],
+        Some(&mut rx),
+        epoch,
+        true,
+        next_head - 2,
+        &params.video_gain_db,
+        false,
+    );
+    assert!(l[..64].iter().all(|&s| s > 0.5));
+}
+
+#[test]
+fn audio_output_clean_start_and_offline_declick_rules() {
+    use video_player_media::AudioFrame;
+
+    let rate = SampleRate::new(44_100).unwrap();
+    let params = VideoPlayerParams::default();
+    let epoch = TimelineEpoch::INITIAL.next();
+
+    // 1. Real-time clean zero-crossing (< 0.02) at sample 0 starts immediately at full gain.
+    let (mut tx, mut rx) = rtrb::RingBuffer::new(256);
+    for pts in 0..32_i64 {
+        tx.push(AudioFrame {
+            l: 0.005,
+            r: -0.005,
+            epoch: epoch.as_u64(),
+            pts_samples: pts,
+        })
+        .unwrap();
+    }
+    let mut rt_engine = AudioOutputEngine::new();
+    rt_engine.configure(rate);
+    let mut l = vec![0.0_f32; 32];
+    let mut r = vec![0.0_f32; 32];
+    rt_engine.render_stereo(
+        &mut l,
+        &mut r,
+        Some(&mut rx),
+        epoch,
+        true,
+        0,
+        &params.video_gain_db,
+        false,
+    );
+    assert!((l[0] - 0.005).abs() < 1e-6);
+    assert!((r[0] + 0.005).abs() < 1e-6);
+
+    // 2. Real-time non-zero step (>= 0.02) at sample 0 still applies the 5 ms de-click fade.
+    let (mut tx2, mut rx2) = rtrb::RingBuffer::new(256);
+    for pts in 0..32_i64 {
+        tx2.push(AudioFrame {
+            l: 0.5,
+            r: -0.5,
+            epoch: epoch.as_u64(),
+            pts_samples: pts,
+        })
+        .unwrap();
+    }
+    let mut rt_step_engine = AudioOutputEngine::new();
+    rt_step_engine.configure(rate);
+    rt_step_engine.render_stereo(
+        &mut l,
+        &mut r,
+        Some(&mut rx2),
+        epoch,
+        true,
+        0,
+        &params.video_gain_db,
+        false,
+    );
+    assert!(l[0].abs() < 0.1, "expected fade-in on RT step at sample 0");
+
+    // 3. Real-time mid-clip seek still fades even near zero crossings.
+    let (mut tx3, mut rx3) = rtrb::RingBuffer::new(256);
+    for pts in 44_100..44_132_i64 {
+        tx3.push(AudioFrame {
+            l: 0.005,
+            r: -0.005,
+            epoch: epoch.as_u64(),
+            pts_samples: pts,
+        })
+        .unwrap();
+    }
+    let mut rt_mid_engine = AudioOutputEngine::new();
+    rt_mid_engine.configure(rate);
+    rt_mid_engine.render_stereo(
+        &mut l,
+        &mut r,
+        Some(&mut rx3),
+        epoch,
+        true,
+        44_100,
+        &params.video_gain_db,
+        false,
+    );
+    assert!(
+        l[0].abs() < 0.001,
+        "expected fade-in on mid-clip RT seek, got {}",
+        l[0]
+    );
+
+    // 4. Offline mode starts cleanly without fade-in even on mid-clip 0.5 step, while unmuting
+    //    mid-stream still fades cleanly.
+    let (mut tx4, mut rx4) = rtrb::RingBuffer::new(512);
+    for pts in 44_100..44_400_i64 {
+        tx4.push(AudioFrame {
+            l: 0.5,
+            r: -0.5,
+            epoch: epoch.as_u64(),
+            pts_samples: pts,
+        })
+        .unwrap();
+    }
+    let mut off_engine = AudioOutputEngine::new();
+    off_engine.configure(rate);
+    off_engine.set_offline_mode(true);
+    off_engine.render_stereo(
+        &mut l,
+        &mut r,
+        Some(&mut rx4),
+        epoch,
+        true,
+        44_100,
+        &params.video_gain_db,
+        false,
+    );
+    assert!((l[0] - 0.5).abs() < 1e-6);
+
+    // Mute for 256 samples (> 5 ms), then unmute and confirm unmute fades back in smoothly.
+    let mut lm = vec![0.0_f32; 256];
+    let mut rm = vec![0.0_f32; 256];
+    off_engine.render_stereo(
+        &mut lm,
+        &mut rm,
+        Some(&mut rx4),
+        epoch,
+        true,
+        44_132,
+        &params.video_gain_db,
+        true,
+    );
+    assert_eq!(lm[255], 0.0);
+
+    off_engine.render_stereo(
+        &mut l[..12],
+        &mut r[..12],
+        Some(&mut rx4),
+        epoch,
+        true,
+        44_388,
+        &params.video_gain_db,
+        false,
+    );
+    assert!(
+        l[0].abs() < 0.1,
+        "expected de-click fade when unmuting mid-stream offline, got {}",
+        l[0]
+    );
+}
+
+#[test]
+fn offline_mode_renders_sample_accurate_audio_from_sample_zero_without_fade_or_drop() {
+    use video_player_media::MediaDecoder;
+
+    let dir = TempDirGuard::new("offline_export");
+    let mp4 = dir.path().join("offline_44k.mp4");
+    synthesize_chunked_mp4(&mp4, 2.0, 320, 240);
+
+    let host_hz = 44_100_u32;
+    let rate = SampleRate::new(host_hz).unwrap();
+
+    // Ground truth from fresh sequential decode (no seek).
+    let mut ref_dec = MediaDecoder::open(&mp4, rate, (320, 240)).expect("open ref mp4");
+    let mut ref_chunks = Vec::new();
+    while ref_dec
+        .decode_next_audio_only_batch(&mut ref_chunks)
+        .expect("decode ref audio")
+    {}
+    let mut expected_samples = Vec::new();
+    for chunk in ref_chunks {
+        assert_eq!(chunk.start_sample, expected_samples.len() as i64);
+        let (pairs, _) = chunk.stereo_samples.as_chunks::<2>();
+        expected_samples.extend_from_slice(pairs);
+    }
+    assert!(expected_samples.len() >= 80_000);
+
+    let params = VideoPlayerParams::default();
+    let target = Arc::new(AtomicPlaybackTarget::new());
+    target.set_offline_mode(true);
+    let (engine, mut audio_rx, _frame_rx) = MediaEngine::spawn(rate, Arc::clone(&target), None);
+    let wake = engine.wake_handle();
+
+    engine
+        .send_command(MediaCommand::LoadFile(mp4))
+        .expect("load offline mp4");
+    target.wait_for_offline_load(|| wake.wake(), Duration::from_secs(10));
+    assert!(matches!(engine.status(), MediaStatus::Ready { .. }));
+
+    let mut ctrl = SyncController::default();
+    ctrl.notify_media_loaded(Seconds::new(2.0));
+
+    let mut audio_out = AudioOutputEngine::new();
+    audio_out.configure(rate);
+    audio_out.set_offline_mode(true);
+
+    let fl_blocks = [64_usize, 127, 256, 512];
+    let mut block_idx = 0_usize;
+    let mut pos = 0_i64;
+    let total_to_render = expected_samples.len();
+    let mut rendered = Vec::with_capacity(total_to_render + 512);
+    let mut l = vec![0.0_f32; 512];
+    let mut r = vec![0.0_f32; 512];
+
+    // Faster-than-real-time tight bounce loop with zero sleeps.
+    while rendered.len() < total_to_render {
+        let len = fl_blocks[block_idx % fl_blocks.len()];
+        block_idx += 1;
+
+        let action = ctrl.update_block(
+            TransportSnapshot {
+                playing: true,
+                pos_samples: Some(SamplePos::new(pos)),
+                pos_seconds_fallback: None,
+                sample_rate: rate,
+                loop_range: None,
+            },
+            len as u32,
+        );
+        target.publish_action(action);
+
+        let (epoch, should_play, playhead_sec) = action_details(action);
+        let playhead_samples = (playhead_sec * f64::from(host_hz)).round() as i64;
+        assert!(should_play);
+
+        target.wait_for_offline_audio(
+            &mut audio_rx,
+            epoch,
+            playhead_samples,
+            len,
+            audio_out.sync_tolerance_samples(),
+            || wake.wake(),
+            Duration::from_secs(5),
+        );
+
+        audio_out.render_stereo(
+            &mut l[..len],
+            &mut r[..len],
+            Some(&mut audio_rx),
+            epoch,
+            should_play,
+            playhead_samples,
+            &params.video_gain_db,
+            false,
+        );
+        for (&sl, &sr) in l[..len].iter().zip(r[..len].iter()) {
+            rendered.push([sl, sr]);
+        }
+        pos += len as i64;
+    }
+
+    let mut max_diff = 0.0_f32;
+    let mut sq_err = 0.0_f64;
+    for (idx, (&[el, er], &[rl, rr])) in expected_samples
+        .iter()
+        .zip(rendered[..total_to_render].iter())
+        .enumerate()
+    {
+        let dl = (el - rl).abs();
+        let dr = (er - rr).abs();
+        max_diff = max_diff.max(dl.max(dr));
+        sq_err += f64::from(dl) * f64::from(dl) + f64::from(dr) * f64::from(dr);
+        assert!(
+            dl.max(dr) < 1e-4,
+            "sample {idx} diverged during offline bounce: expected=({el},{er}) rendered=({rl},{rr})"
+        );
+    }
+
+    let rms_err = (sq_err / (total_to_render * 2) as f64).sqrt();
+    let rms_db = 20.0 * rms_err.max(1e-12).log10();
+    assert!(
+        rms_db < -90.0,
+        "expected <-90 dBFS offline null residual from sample 0, got {rms_db:.2} dBFS (max_diff={max_diff})"
+    );
+    drop(engine);
+}

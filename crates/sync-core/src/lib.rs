@@ -657,4 +657,46 @@ mod tests {
         assert_eq!(ctrl.free_play_start(), Seconds::ZERO);
         assert_eq!(ctrl.free_play_end(), Some(dur));
     }
+
+    #[test]
+    fn invalidate_seek_state_forces_seek_while_preserving_trim_markers() {
+        let mut ctrl = SyncController::default();
+        let dur = Seconds::new(10.0).unwrap();
+        let s2 = Seconds::new(2.0).unwrap();
+        let s6 = Seconds::new(6.0).unwrap();
+        ctrl.notify_media_loaded(Some(dur));
+        ctrl.apply_free_play_command(FreePlayCommand::SetStart(s2));
+        ctrl.apply_free_play_command(FreePlayCommand::SetEnd(s6));
+
+        // Pause at sample 0 (establishes last_paused_seek_pos = 0.0 -> would warm-resume otherwise).
+        let paused_epoch = match ctrl.update_block(snap(false, Some(0)), 512) {
+            SyncAction::Seek {
+                epoch, play_after, ..
+            } => {
+                assert!(!play_after);
+                epoch
+            }
+            other => panic!("expected initial paused Seek, got {other:?}"),
+        };
+
+        ctrl.invalidate_seek_state();
+        assert!(ctrl.epoch() > paused_epoch);
+        assert_eq!(ctrl.media_duration(), Some(dur));
+        assert_eq!(ctrl.free_play_start(), s2);
+        assert_eq!(ctrl.free_play_end(), Some(s6));
+
+        // Next rolling block at sample 0 must emit Seek (not warm ContinuePlaying).
+        match ctrl.update_block(snap(true, Some(0)), 512) {
+            SyncAction::Seek {
+                target,
+                epoch,
+                play_after,
+            } => {
+                assert_eq!(target, Seconds::ZERO);
+                assert_eq!(epoch, ctrl.epoch());
+                assert!(play_after);
+            }
+            other => panic!("expected fresh Seek after invalidate_seek_state, got {other:?}"),
+        }
+    }
 }

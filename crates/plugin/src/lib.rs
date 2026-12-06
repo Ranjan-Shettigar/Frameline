@@ -18,9 +18,10 @@ use parking_lot::Mutex;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use video_player_media::{
     AtomicPlaybackTarget, AudioFrame, FrameReceiver, MediaCommand, MediaEngine, MediaStatus,
+    MediaWakeHandle,
 };
 use video_player_sync::{
     FreePlayCommand, LoopRange, PlaybackMode, SamplePos, SampleRate, Seconds, SyncAction,
@@ -28,6 +29,108 @@ use video_player_sync::{
 };
 
 const FREE_PLAY_CMD_CAPACITY: usize = 16;
+const FREEWHEEL_WINDOW_SEC: f64 = 0.120;
+const FREEWHEEL_MIN_BLOCKS: u32 = 4;
+const FREEWHEEL_ENTER_IDLE_RATIO: f64 = 0.20;
+const FREEWHEEL_EXIT_IDLE_RATIO: f64 = 0.65;
+
+/// Detects faster-than-real-time ("freewheeling") host export calls when a DAW does not
+/// switch `ProcessMode` to `Offline`, using only timestamps and contiguous sample tracking.
+#[derive(Debug, Default)]
+pub struct FreewheelDetector {
+    last_process_exit: Option<Instant>,
+    expected_next_sample: Option<i64>,
+    window_samples: u64,
+    window_blocks: u32,
+    window_host_idle_sec: f64,
+    inferred_offline: bool,
+}
+
+impl FreewheelDetector {
+    /// Creates a cleared detector in real-time mode (`inferred_offline == false`).
+    pub const fn new() -> Self {
+        Self {
+            last_process_exit: None,
+            expected_next_sample: None,
+            window_samples: 0,
+            window_blocks: 0,
+            window_host_idle_sec: 0.0,
+            inferred_offline: false,
+        }
+    }
+
+    /// Resets pacing history and clears `inferred_offline`.
+    pub fn reset(&mut self) {
+        self.last_process_exit = None;
+        self.expected_next_sample = None;
+        self.window_samples = 0;
+        self.window_blocks = 0;
+        self.window_host_idle_sec = 0.0;
+        self.inferred_offline = false;
+    }
+
+    /// Returns whether faster-than-real-time freewheeling is currently inferred.
+    #[inline]
+    pub const fn is_inferred_offline(&self) -> bool {
+        self.inferred_offline
+    }
+
+    /// Records the entry of a `process()` block and returns the updated `inferred_offline` state.
+    pub fn on_block_start(
+        &mut self,
+        now: Instant,
+        should_play_audio: bool,
+        playhead_samples: i64,
+        block_frames: usize,
+        sample_rate: SampleRate,
+    ) -> bool {
+        if !should_play_audio || block_frames == 0 {
+            self.reset();
+            return false;
+        }
+
+        let contiguous = self
+            .expected_next_sample
+            .is_some_and(|exp| (playhead_samples - exp).abs() <= 4);
+        if contiguous {
+            if let Some(prev_exit) = self.last_process_exit {
+                self.window_host_idle_sec += now.saturating_duration_since(prev_exit).as_secs_f64();
+            }
+        } else {
+            self.window_samples = 0;
+            self.window_blocks = 0;
+            self.window_host_idle_sec = 0.0;
+        }
+
+        self.window_samples = self.window_samples.saturating_add(block_frames as u64);
+        self.window_blocks = self.window_blocks.saturating_add(1);
+        self.expected_next_sample = Some(playhead_samples.saturating_add(block_frames as i64));
+
+        let window_audio_sec = self.window_samples as f64 / sample_rate.as_f64();
+        if self.window_blocks >= FREEWHEEL_MIN_BLOCKS && window_audio_sec >= FREEWHEEL_WINDOW_SEC {
+            if !self.inferred_offline
+                && self.window_host_idle_sec < window_audio_sec * FREEWHEEL_ENTER_IDLE_RATIO
+            {
+                self.inferred_offline = true;
+            } else if self.inferred_offline
+                && self.window_host_idle_sec >= window_audio_sec * FREEWHEEL_EXIT_IDLE_RATIO
+            {
+                self.inferred_offline = false;
+            }
+            self.window_samples = 0;
+            self.window_blocks = 0;
+            self.window_host_idle_sec = 0.0;
+        }
+
+        self.inferred_offline
+    }
+
+    /// Records the exit timestamp of a `process()` block so only host idle time is measured.
+    #[inline]
+    pub fn on_block_end(&mut self, now: Instant) {
+        self.last_process_exit = Some(now);
+    }
+}
 
 /// Background tasks dispatched safely off the real-time audio thread.
 pub enum PluginBackgroundTask {
@@ -199,6 +302,14 @@ impl SharedPluginState {
         self.pending_audio_rx.lock().take()
     }
 
+    /// Returns a non-blocking wake handle for the media worker thread if started.
+    pub fn media_wake_handle(&self) -> Option<MediaWakeHandle> {
+        self.media_engine
+            .lock()
+            .as_ref()
+            .map(MediaEngine::wake_handle)
+    }
+
     /// Returns whether Free-Play is currently active (display atomic).
     pub fn free_play_playing(&self) -> bool {
         self.free_play_playing_display.load(Ordering::Relaxed)
@@ -264,9 +375,32 @@ pub struct VideoPlayerPlugin {
     audio_rx: Option<rtrb::Consumer<AudioFrame>>,
     free_play_cmd_rx: rtrb::Consumer<FreePlayCommand>,
     sample_rate: SampleRate,
+    explicit_offline_mode: bool,
+    effective_offline_mode: bool,
+    freewheel: FreewheelDetector,
+    media_wake: Option<MediaWakeHandle>,
     last_media_loaded_gen: u64,
     last_dispatched_path_gen: u64,
     last_trim_restore_gen: u64,
+}
+
+impl VideoPlayerPlugin {
+    fn apply_effective_offline_mode(&mut self, next_offline: bool) {
+        if next_offline == self.effective_offline_mode {
+            return;
+        }
+        let was_offline = self.effective_offline_mode;
+        self.effective_offline_mode = next_offline;
+        self.audio_output.set_offline_mode(next_offline);
+        self.shared.playback_target.set_offline_mode(next_offline);
+        if next_offline {
+            if let Some(wake) = &self.media_wake {
+                wake.wake();
+            }
+        } else if was_offline {
+            self.sync.invalidate_seek_state();
+        }
+    }
 }
 
 impl Default for VideoPlayerPlugin {
@@ -282,6 +416,10 @@ impl Default for VideoPlayerPlugin {
             audio_rx: None,
             free_play_cmd_rx,
             sample_rate: SampleRate::new(48_000).expect("48000 is non-zero"),
+            explicit_offline_mode: false,
+            effective_offline_mode: false,
+            freewheel: FreewheelDetector::new(),
+            media_wake: None,
             last_media_loaded_gen: 0,
             last_dispatched_path_gen: 0,
             last_trim_restore_gen: 0,
@@ -359,6 +497,18 @@ impl Plugin for VideoPlayerPlugin {
         let Some(rate) = SampleRate::from_f32(buffer_config.sample_rate) else {
             return false;
         };
+        let was_explicit_offline = self.explicit_offline_mode;
+        let is_explicit_offline = matches!(buffer_config.process_mode, ProcessMode::Offline);
+        let rate_changed = self.sample_rate != rate;
+
+        self.freewheel.reset();
+        self.explicit_offline_mode = is_explicit_offline;
+        self.effective_offline_mode = is_explicit_offline;
+        self.audio_output.set_offline_mode(is_explicit_offline);
+        self.shared
+            .playback_target
+            .set_offline_mode(is_explicit_offline);
+
         self.sample_rate = rate;
         self.shared
             .host_sample_rate
@@ -366,6 +516,7 @@ impl Plugin for VideoPlayerPlugin {
         self.audio_output.configure(rate);
 
         self.shared.ensure_media_engine_started();
+        self.media_wake = self.shared.media_wake_handle();
         prewarm_shared_wgpu_async();
         if let Some(rx) = self.shared.take_pending_audio_rx() {
             self.audio_rx = Some(rx);
@@ -379,15 +530,26 @@ impl Plugin for VideoPlayerPlugin {
             self.shared.sync_persisted_video_if_needed();
         }
 
+        if was_explicit_offline != is_explicit_offline || rate_changed {
+            self.sync.invalidate_seek_state();
+        }
+        if is_explicit_offline && let Some(wake) = &self.media_wake {
+            wake.wake();
+        }
+
         true
     }
 
     fn reset(&mut self) {
         self.audio_output.reset();
+        self.freewheel.reset();
+        self.apply_effective_offline_mode(self.explicit_offline_mode);
     }
 
     fn deactivate(&mut self) {
         self.audio_output.reset();
+        self.freewheel.reset();
+        self.apply_effective_offline_mode(self.explicit_offline_mode);
         self.shared
             .playback_target
             .publish_action(SyncAction::Paused {
@@ -402,10 +564,28 @@ impl Plugin for VideoPlayerPlugin {
         _auxiliary_buffers: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
+        let block_start_now = Instant::now();
+
         let path_gen = self.shared.params.video_path.restore_gen();
         if path_gen != self.last_dispatched_path_gen {
             self.last_dispatched_path_gen = path_gen;
-            context.execute_background(PluginBackgroundTask::SyncPersistedVideo);
+            if self.effective_offline_mode {
+                self.shared.sync_persisted_video_if_needed();
+            } else {
+                context.execute_background(PluginBackgroundTask::SyncPersistedVideo);
+            }
+        }
+
+        if self.effective_offline_mode {
+            let wake_ref = self.media_wake.as_ref();
+            self.shared.playback_target.wait_for_offline_load(
+                || {
+                    if let Some(w) = wake_ref {
+                        w.wake();
+                    }
+                },
+                Duration::from_secs(10),
+            );
         }
 
         let (loaded_gen, duration) = self.shared.playback_target.media_loaded_state();
@@ -499,6 +679,37 @@ impl Plugin for VideoPlayerPlugin {
         };
         let playhead_samples = (playhead_sec * self.sample_rate.as_f64()).round() as i64;
 
+        if !self.explicit_offline_mode {
+            let inferred = self.freewheel.on_block_start(
+                block_start_now,
+                should_play_audio,
+                playhead_samples,
+                buffer.samples(),
+                self.sample_rate,
+            );
+            self.apply_effective_offline_mode(inferred);
+        }
+
+        if self.effective_offline_mode
+            && should_play_audio
+            && let Some(rx) = self.audio_rx.as_mut()
+        {
+            let wake_ref = self.media_wake.as_ref();
+            self.shared.playback_target.wait_for_offline_audio(
+                rx,
+                active_epoch,
+                playhead_samples,
+                buffer.samples(),
+                self.audio_output.sync_tolerance_samples(),
+                || {
+                    if let Some(w) = wake_ref {
+                        w.wake();
+                    }
+                },
+                Duration::from_secs(5),
+            );
+        }
+
         self.audio_output.render_buffer(
             buffer,
             self.audio_rx.as_mut(),
@@ -508,6 +719,10 @@ impl Plugin for VideoPlayerPlugin {
             &self.shared.params.video_gain_db,
             muted,
         );
+
+        if !self.explicit_offline_mode {
+            self.freewheel.on_block_end(Instant::now());
+        }
 
         ProcessStatus::KeepAlive
     }
@@ -805,5 +1020,67 @@ mod tests {
             assert!(fallback.contains(egui_wgpu::wgpu::Backends::DX12));
             assert!(fallback.contains(egui_wgpu::wgpu::Backends::GL));
         }
+    }
+
+    #[test]
+    fn freewheel_detector_distinguishes_realtime_pacing_from_back_to_back_exports() {
+        let rate = SampleRate::new(44_100).unwrap();
+        let mut detector = FreewheelDetector::new();
+        let t0 = Instant::now();
+        let block = 512_usize;
+        let block_dt = Duration::from_secs_f64(block as f64 / rate.as_f64());
+
+        // 1. Real-time 1x pacing (~11.6 ms host idle per 512-sample block) never triggers offline mode.
+        let mut pos = 0_i64;
+        let mut now = t0;
+        for _ in 0..32 {
+            assert!(!detector.on_block_start(now, true, pos, block, rate));
+            now += Duration::from_micros(200);
+            detector.on_block_end(now);
+            now += block_dt;
+            pos += block as i64;
+        }
+
+        // 2. Back-to-back freewheeling (<0.2 ms host idle per block) engages within 120 ms and stays
+        //    engaged even when our own `process()` spends 10 ms waiting for the worker.
+        detector.reset();
+        pos = 0;
+        now = t0;
+        let mut engaged_at_sample = None;
+        for _ in 0..40 {
+            let inf = detector.on_block_start(now, true, pos, block, rate);
+            if inf && engaged_at_sample.is_none() {
+                engaged_at_sample = Some(pos);
+            }
+            now += Duration::from_millis(10);
+            detector.on_block_end(now);
+            now += Duration::from_micros(50);
+            pos += block as i64;
+        }
+        let engaged =
+            engaged_at_sample.expect("freewheel detector should trigger during fast export");
+        assert!(
+            engaged <= 6_000,
+            "expected freewheel detection within ~120 ms (<6000 samples), got {engaged}"
+        );
+        assert!(detector.is_inferred_offline());
+
+        // 3. Returning to 1x real-time pacing cleanly exits inferred offline mode.
+        for _ in 0..16 {
+            now += Duration::from_micros(200);
+            detector.on_block_end(now);
+            now += block_dt;
+            let _ = detector.on_block_start(now, true, pos, block, rate);
+            pos += block as i64;
+        }
+        assert!(
+            !detector.is_inferred_offline(),
+            "expected detector to exit inferred offline mode on return to 1x pacing"
+        );
+
+        // 4. Stopping transport resets inferred offline immediately.
+        detector.inferred_offline = true;
+        assert!(!detector.on_block_start(now, false, pos, block, rate));
+        assert!(!detector.is_inferred_offline());
     }
 }
