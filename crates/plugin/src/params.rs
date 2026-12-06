@@ -144,8 +144,10 @@ impl<'a> PersistentField<'a, (f32, f32)> for PersistedEditorSize {
 
 /// Validated persisted Free-Play trim range `(start_sec, Option<end_sec>)`.
 ///
-/// Stored purely in atomics so the real-time audio thread can check DAW restore state without locking.
+/// Uses a wait-free seqlock so the real-time audio thread reads consistent bounds without locking.
 pub struct PersistedTrimRange {
+    seq: AtomicU64,
+    write_lock: parking_lot::Mutex<()>,
     has_range: AtomicBool,
     start_bits: AtomicU64,
     has_end: AtomicBool,
@@ -157,6 +159,8 @@ impl PersistedTrimRange {
     /// Creates an empty persisted trim range at restore generation `0`.
     pub fn new() -> Self {
         Self {
+            seq: AtomicU64::new(0),
+            write_lock: parking_lot::Mutex::new(()),
             has_range: AtomicBool::new(false),
             start_bits: AtomicU64::new(0.0_f64.to_bits()),
             has_end: AtomicBool::new(false),
@@ -180,39 +184,55 @@ impl PersistedTrimRange {
     }
 
     fn write_atomic(&self, sanitized: Option<(f64, Option<f64>)>) {
+        let _write_guard = self.write_lock.lock();
+        // Odd sequence signals a concurrent write; `Release` fence publishes payload before even close.
+        self.seq.fetch_add(1, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
         match sanitized {
             Some((start, Some(end))) => {
                 self.start_bits.store(start.to_bits(), Ordering::Relaxed);
                 self.end_bits.store(end.to_bits(), Ordering::Relaxed);
                 self.has_end.store(true, Ordering::Relaxed);
-                self.has_range.store(true, Ordering::Release);
+                self.has_range.store(true, Ordering::Relaxed);
             }
             Some((start, None)) => {
                 self.start_bits.store(start.to_bits(), Ordering::Relaxed);
                 self.end_bits.store(0.0_f64.to_bits(), Ordering::Relaxed);
                 self.has_end.store(false, Ordering::Relaxed);
-                self.has_range.store(true, Ordering::Release);
+                self.has_range.store(true, Ordering::Relaxed);
             }
             None => {
                 self.start_bits.store(0.0_f64.to_bits(), Ordering::Relaxed);
                 self.end_bits.store(0.0_f64.to_bits(), Ordering::Relaxed);
                 self.has_end.store(false, Ordering::Relaxed);
-                self.has_range.store(false, Ordering::Release);
+                self.has_range.store(false, Ordering::Relaxed);
             }
         }
+        self.seq.fetch_add(1, Ordering::Release);
     }
 
-    /// Reads the stored `(start_sec, Option<end_sec>)` atomically (RT-safe).
+    /// Reads the stored `(start_sec, Option<end_sec>)` consistently via lock-free seqlock (RT-safe).
     pub fn get(&self) -> Option<(f64, Option<f64>)> {
-        if !self.has_range.load(Ordering::Acquire) {
-            return None;
+        for _ in 0..16 {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let has_range = self.has_range.load(Ordering::Relaxed);
+            let start = f64::from_bits(self.start_bits.load(Ordering::Relaxed));
+            let has_end = self.has_end.load(Ordering::Relaxed);
+            let end = f64::from_bits(self.end_bits.load(Ordering::Relaxed));
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                if !has_range {
+                    return None;
+                }
+                return Some((start, has_end.then_some(end)));
+            }
         }
-        let start = f64::from_bits(self.start_bits.load(Ordering::Relaxed));
-        let end = self
-            .has_end
-            .load(Ordering::Relaxed)
-            .then(|| f64::from_bits(self.end_bits.load(Ordering::Relaxed)));
-        Some((start, end))
+        None
     }
 
     /// Updates the trim range from local UI interaction without bumping `restore_gen`.
@@ -391,5 +411,47 @@ mod tests {
 
         dst_trim.free_play_trim.set(Some((10.0, Some(3.0))));
         assert_eq!(dst_trim.free_play_trim.get(), Some((10.0, Some(10.0))));
+    }
+
+    #[test]
+    fn persisted_trim_range_seqlock_never_exposes_torn_reads() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool as StdAtomicBool;
+
+        let trim = Arc::new(PersistedTrimRange::new());
+        let done = Arc::new(StdAtomicBool::new(false));
+
+        let mut readers = Vec::new();
+        for _ in 0..2 {
+            let t = Arc::clone(&trim);
+            let d = Arc::clone(&done);
+            readers.push(std::thread::spawn(move || {
+                while !d.load(Ordering::Relaxed) {
+                    if let Some((start, end_opt)) = t.get() {
+                        assert!(start >= 0.0 && start.is_finite());
+                        if let Some(end) = end_opt {
+                            assert!(
+                                (end - (start + 2.5)).abs() < 1e-9,
+                                "observed torn trim read: start={start}, end={end}"
+                            );
+                        }
+                    }
+                }
+            }));
+        }
+
+        for step in 0..20_000_u32 {
+            let s = f64::from(step) * 0.01;
+            match step % 3 {
+                0 => trim.set_local(Some((s, Some(s + 2.5)))),
+                1 => trim.set_local(Some((s, None))),
+                _ => trim.set_local(None),
+            }
+        }
+
+        done.store(true, Ordering::Relaxed);
+        for r in readers {
+            r.join().expect("reader thread joined");
+        }
     }
 }

@@ -17,7 +17,6 @@ required-features = ["standalone"]
 default = ["standalone"]
 standalone = ["nice-plug/standalone", "dep:cpal"]
 assert_process_allocs = ["nice-plug/assert_process_allocs"]
-opengl = ["nice-plug-egui/opengl"]
 
 [dependencies]
 video-player-sync.workspace = true

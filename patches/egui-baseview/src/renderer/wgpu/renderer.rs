@@ -11,6 +11,11 @@ use egui_wgpu::{
     },
 };
 
+#[cfg(all(feature = "log", not(feature = "tracing")))]
+use log::error;
+#[cfg(feature = "tracing")]
+use tracing::error;
+
 pub use egui_wgpu::WgpuConfiguration;
 
 #[derive(Debug, Clone)]
@@ -146,7 +151,27 @@ impl Renderer {
         &self.render_state
     }
 
-    fn configure_surface(&self, width: u32, height: u32) {
+    fn clamped_extent(&self, width: u32, height: u32) -> (u32, u32) {
+        let max_dim = self
+            .render_state
+            .device
+            .limits()
+            .max_texture_dimension_2d
+            .max(1);
+        (width.clamp(1, max_dim), height.clamp(1, max_dim))
+    }
+
+    fn configure_surface(&self, width: u32, height: u32) -> bool {
+        let (w, h) = self.clamped_extent(width, height);
+        let Some(default_cfg) = self
+            .surface
+            .get_default_config(&self.render_state.adapter, w, h)
+        else {
+            #[cfg(any(feature = "tracing", feature = "log"))]
+            error!("Unsupported wgpu surface configuration for {}x{}", w, h);
+            return false;
+        };
+
         let usage = TextureUsages::RENDER_ATTACHMENT;
 
         let mut surf_config = SurfaceConfiguration {
@@ -154,10 +179,7 @@ impl Renderer {
             format: self.render_state.target_format,
             present_mode: self.present_mode,
             view_formats: Vec::new(),
-            ..self
-                .surface
-                .get_default_config(&self.render_state.adapter, width, height)
-                .expect("Unsupported surface")
+            ..default_cfg
         };
 
         if let Some(desired_maximum_frame_latency) = self
@@ -171,15 +193,19 @@ impl Renderer {
 
         self.surface
             .configure(&self.render_state.device, &surf_config);
+        true
     }
 
-    fn resize_and_generate_msaa_view(&mut self, width: u32, height: u32) {
+    fn resize_and_generate_msaa_view(&mut self, width: u32, height: u32) -> bool {
+        let (w, h) = self.clamped_extent(width, height);
+        if !self.configure_surface(w, h) {
+            return false;
+        }
+
         let render_state = self.render_state.as_ref();
 
-        self.width = width;
-        self.height = height;
-
-        self.configure_surface(width, height);
+        self.width = w;
+        self.height = h;
 
         let texture_format = render_state.target_format;
 
@@ -190,8 +216,8 @@ impl Renderer {
                     .create_texture(&TextureDescriptor {
                         label: Some("egui_msaa_texture"),
                         size: Extent3d {
-                            width,
-                            height,
+                            width: w,
+                            height: h,
                             depth_or_array_layers: 1,
                         },
                         mip_level_count: 1,
@@ -206,6 +232,7 @@ impl Renderer {
         } else {
             self.msaa_texture_view = None;
         }
+        true
     }
 
     fn flush_textures_delta(&self, full_output: &mut FullOutput) {
@@ -239,7 +266,9 @@ impl Renderer {
             wgpu::CurrentSurfaceTexture::Suboptimal(texture) => {
                 // Reconfigure immediately so live resize frames are always presented at exact size.
                 drop(texture);
-                self.configure_surface(width, height);
+                if !self.configure_surface(width, height) {
+                    return None;
+                }
                 match self.surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(tex)
                     | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => Some(tex),
@@ -247,7 +276,9 @@ impl Renderer {
                 }
             }
             wgpu::CurrentSurfaceTexture::Outdated => {
-                self.configure_surface(width, height);
+                if !self.configure_surface(width, height) {
+                    return None;
+                }
                 match self.surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(tex)
                     | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => Some(tex),
@@ -255,11 +286,19 @@ impl Renderer {
                 }
             }
             wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface = self
-                    .instance
-                    .create_surface(window.platform_handle())
-                    .unwrap();
-                self.configure_surface(width, height);
+                match self.instance.create_surface(window.platform_handle()) {
+                    Ok(surface) => {
+                        self.surface = surface;
+                    }
+                    Err(_err) => {
+                        #[cfg(any(feature = "tracing", feature = "log"))]
+                        error!("Failed to recreate lost wgpu surface: {}", _err);
+                        return None;
+                    }
+                }
+                if !self.configure_surface(width, height) {
+                    return None;
+                }
                 match self.surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(tex)
                     | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => Some(tex),
@@ -268,7 +307,9 @@ impl Renderer {
             }
             wgpu::CurrentSurfaceTexture::Occluded | wgpu::CurrentSurfaceTexture::Timeout => None,
             wgpu::CurrentSurfaceTexture::Validation => {
-                unreachable!("No error scope registered, so validation errors will panic")
+                #[cfg(any(feature = "tracing", feature = "log"))]
+                error!("wgpu surface validation error while acquiring texture; skipping frame");
+                None
             }
         }
     }
@@ -287,16 +328,18 @@ impl Renderer {
             return;
         }
 
+        let (clamped_w, clamped_h) = self.clamped_extent(physical_size.width, physical_size.height);
         let needs_msaa = self.msaa_samples > 1;
-        if self.width != physical_size.width
-            || self.height != physical_size.height
-            || (needs_msaa && self.msaa_texture_view.is_none())
+        if (self.width != clamped_w
+            || self.height != clamped_h
+            || (needs_msaa && self.msaa_texture_view.is_none()))
+            && !self.resize_and_generate_msaa_view(clamped_w, clamped_h)
         {
-            self.resize_and_generate_msaa_view(physical_size.width, physical_size.height);
+            self.flush_textures_delta(full_output);
+            return;
         }
 
-        let Some(output_frame) =
-            self.acquire_surface_texture(window, physical_size.width, physical_size.height)
+        let Some(output_frame) = self.acquire_surface_texture(window, clamped_w, clamped_h)
         else {
             self.flush_textures_delta(full_output);
             window.request_redraw();

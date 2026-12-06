@@ -32,8 +32,17 @@ fn main() -> nice_plug_xtask::Result<()> {
 }
 
 #[cfg(target_os = "windows")]
-fn parse_bundle_options(args: &[String]) -> (bool, &str, Option<&str>) {
+struct BundleOptions<'a> {
+    bundles_plugin: bool,
+    profile_dir: &'a str,
+    cargo_profile: Option<&'a str>,
+    target_triple: Option<&'a str>,
+}
+
+#[cfg(target_os = "windows")]
+fn parse_bundle_options(args: &[String]) -> BundleOptions<'_> {
     let mut profile_dir = "debug";
+    let mut cargo_profile: Option<&str> = None;
     let mut target_triple: Option<&str> = None;
     let mut has_explicit_package_flag = false;
     let mut bundles_plugin = false;
@@ -57,15 +66,20 @@ fn parse_bundle_options(args: &[String]) -> (bool, &str, Option<&str>) {
                     bundles_plugin = true;
                 }
             }
-            "--release" => profile_dir = "release",
+            "--release" => {
+                profile_dir = "release";
+                cargo_profile = Some("release");
+            }
             "--profile" => {
                 if let Some(val) = args.get(i + 1) {
+                    cargo_profile = Some(val.as_str());
                     profile_dir = if val == "dev" { "debug" } else { val.as_str() };
                     i += 1;
                 }
             }
             a if a.starts_with("--profile=") => {
                 if let Some(val) = a.strip_prefix("--profile=") {
+                    cargo_profile = Some(val);
                     profile_dir = if val == "dev" { "debug" } else { val };
                 }
             }
@@ -87,7 +101,44 @@ fn parse_bundle_options(args: &[String]) -> (bool, &str, Option<&str>) {
         bundles_plugin = args.get(1).map(String::as_str) == Some(PLUGIN_PACKAGE);
     }
 
-    (bundles_plugin, profile_dir, target_triple)
+    BundleOptions {
+        bundles_plugin,
+        profile_dir,
+        cargo_profile,
+        target_triple,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn build_standalone_binary(opts: &BundleOptions<'_>) -> anyhow::Result<()> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut cmd = std::process::Command::new(cargo);
+    cmd.args([
+        "build",
+        "--package",
+        PLUGIN_PACKAGE,
+        "--bin",
+        "video-player-standalone",
+    ]);
+    match opts.cargo_profile {
+        Some("release") => {
+            cmd.arg("--release");
+        }
+        Some(profile) if profile != "dev" => {
+            cmd.args(["--profile", profile]);
+        }
+        _ => {}
+    }
+    if let Some(triple) = opts.target_triple {
+        cmd.args(["--target", triple]);
+    }
+    let status = cmd
+        .status()
+        .context("Failed to execute cargo build for video-player-standalone")?;
+    if !status.success() {
+        bail!("Building video-player-standalone failed with status {status}");
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -101,6 +152,21 @@ fn bundle_windows_lgpl_ffmpeg(args: &[String]) -> anyhow::Result<()> {
     if !license_src.is_file() {
         bail!(
             "Missing FFmpeg LGPL license file at {}",
+            license_src.display()
+        );
+    }
+    let license_text = fs::read_to_string(&license_src).with_context(|| {
+        format!(
+            "Failed reading FFmpeg license notice at {}",
+            license_src.display()
+        )
+    })?;
+    if !license_text
+        .to_ascii_uppercase()
+        .contains("LESSER GENERAL PUBLIC LICENSE")
+    {
+        bail!(
+            "Refusing non-LGPL license file at {} (expected LGPL notice)",
             license_src.display()
         );
     }
@@ -118,25 +184,30 @@ fn bundle_windows_lgpl_ffmpeg(args: &[String]) -> anyhow::Result<()> {
     // Abort if any banned GPL DLL slipped into target/bundled.
     audit_no_gpl_dlls(&bundled_root)?;
 
-    let (bundles_plugin, profile_dir, target_triple) = parse_bundle_options(args);
-    if bundles_plugin {
+    let opts = parse_bundle_options(args);
+    if opts.bundles_plugin {
+        build_standalone_binary(&opts)?;
         let mut src_exe = PathBuf::from("target");
-        if let Some(triple) = target_triple {
+        if let Some(triple) = opts.target_triple {
             src_exe.push(triple);
         }
-        src_exe.push(profile_dir);
+        src_exe.push(opts.profile_dir);
         src_exe.push(STANDALONE_BIN_EXE);
-        if src_exe.is_file() {
-            let dst_exe = bundled_root.join(BUNDLED_STANDALONE_EXE);
-            fs::copy(&src_exe, &dst_exe).with_context(|| {
-                format!(
-                    "Failed copying standalone binary {} to {}",
-                    src_exe.display(),
-                    dst_exe.display()
-                )
-            })?;
-            eprintln!("Bundled standalone executable into '{}'", dst_exe.display());
+        if !src_exe.is_file() {
+            bail!(
+                "Expected rebuilt standalone binary missing at {}",
+                src_exe.display()
+            );
         }
+        let dst_exe = bundled_root.join(BUNDLED_STANDALONE_EXE);
+        fs::copy(&src_exe, &dst_exe).with_context(|| {
+            format!(
+                "Failed copying standalone binary {} to {}",
+                src_exe.display(),
+                dst_exe.display()
+            )
+        })?;
+        eprintln!("Bundled standalone executable into '{}'", dst_exe.display());
     }
 
     let vst3_arch_dir = bundled_root

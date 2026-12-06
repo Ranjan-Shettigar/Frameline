@@ -78,6 +78,7 @@ pub struct DecodedAudioChunk {
 struct AudioStreamState {
     stream_index: usize,
     time_base: Rational,
+    start_sec: f64,
     seek_preroll_sec: f64,
     decoder: decoder::Audio,
     resampler: Option<resampling::Context>,
@@ -210,7 +211,20 @@ impl MediaDecoder {
             let audio_stream_index = audio_stream.index();
             let audio_time_base = audio_stream.time_base();
             // SAFETY: `audio_stream.as_ptr()` is a valid `AVStream` borrowed from `input`.
-            let raw_par = unsafe { (*audio_stream.as_ptr()).codecpar };
+            let (raw_par, raw_audio_start) = unsafe {
+                let raw_stream = audio_stream.as_ptr();
+                ((*raw_stream).codecpar, (*raw_stream).start_time)
+            };
+            let audio_start_sec = if raw_audio_start != ffi::AV_NOPTS_VALUE {
+                let sec = ticks_to_seconds(raw_audio_start, audio_time_base);
+                if sec.is_finite() && sec.abs() < 1.0e7 {
+                    sec
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
             let preroll_samples = if !raw_par.is_null() {
                 // SAFETY: `raw_par` is non-null and owned by `audio_stream`.
                 unsafe { (*raw_par).seek_preroll }.max(0)
@@ -242,6 +256,7 @@ impl MediaDecoder {
             Some(AudioStreamState {
                 stream_index: audio_stream_index,
                 time_base: audio_time_base,
+                start_sec: audio_start_sec,
                 seek_preroll_sec,
                 decoder: audio_decoder,
                 resampler: None,
@@ -402,12 +417,11 @@ impl MediaDecoder {
     pub fn seek(&mut self, target: Seconds) -> Result<(), MediaError> {
         // Near t = 0, seek the audio stream slightly negative so MP4/MOV/AAC containers include
         // negative-PTS priming frames (e.g. pts = -1024) required to warm up the MDCT window.
+        // Skip this shortcut when audio starts noticeably later than video so opening video is kept.
         let seek_preroll_audio = self.audio.as_ref().and_then(|audio| {
-            (target.as_f64() <= audio.seek_preroll_sec).then_some((
-                audio.stream_index,
-                audio.time_base,
-                audio.seek_preroll_sec,
-            ))
+            (target.as_f64() <= audio.seek_preroll_sec
+                && audio.start_sec <= self.stream_start_sec + 0.100)
+                .then_some((audio.stream_index, audio.time_base, audio.seek_preroll_sec))
         });
         let audio_seek_ok = if let Some((stream_idx, time_base, preroll_sec)) = seek_preroll_audio {
             let tb_num = f64::from(time_base.numerator());
@@ -1115,14 +1129,18 @@ impl MediaDecoder {
                     for frame in video_out.drain(..) {
                         recycle_buffer(video_recycle, frame.data);
                     }
-                    self.fallback_to_software_decoder()?;
+                    // If `fallback_to_software_decoder()` rewound via `seek()`, return cleanly so
+                    // normal demuxing resumes from the keyframe instead of re-sending a stale packet.
+                    if self.fallback_to_software_decoder()? {
+                        return Ok(());
+                    }
                 }
                 Err(err) => return Err(err),
             }
         }
     }
 
-    fn fallback_to_software_decoder(&mut self) -> Result<(), MediaError> {
+    fn fallback_to_software_decoder(&mut self) -> Result<bool, MediaError> {
         let stream = self.input.stream(self.video_stream_index).ok_or_else(|| {
             MediaError::NoVideoStream {
                 path: self.metadata.path.clone(),
@@ -1140,8 +1158,10 @@ impl MediaDecoder {
         self.scaler_src = None;
         if let Some(last_pts) = self.last_video_pts_sec {
             let _ = self.seek(Seconds::clamped(last_pts));
+            Ok(true)
+        } else {
+            Ok(false)
         }
-        Ok(())
     }
 
     fn send_and_drain_audio_packet(
@@ -1755,6 +1775,17 @@ fn codec_supports_hw_candidate(codec: ffmpeg_next::Codec, candidate: HwBackendCa
     }
 }
 
+fn is_sw_pix_fmt(fmt: ffi::AVPixelFormat) -> bool {
+    // SAFETY: `av_pix_fmt_desc_get` accepts any `AVPixelFormat` enum value and returns either
+    // null or a pointer to a static immutable `AVPixFmtDescriptor`.
+    let desc = unsafe { ffi::av_pix_fmt_desc_get(fmt) };
+    if desc.is_null() {
+        return false;
+    }
+    // SAFETY: `desc` is non-null and points to a static `AVPixFmtDescriptor`.
+    (unsafe { (*desc).flags } & (ffi::AV_PIX_FMT_FLAG_HWACCEL as u64)) == 0
+}
+
 /// # Safety
 /// Called by FFmpeg inside `AVCodecContext` when negotiating decoder pixel formats.
 /// `ctx` and `pix_fmts` must be valid pointers provided by libavcodec, with `pix_fmts`
@@ -1799,16 +1830,7 @@ unsafe extern "C" fn hw_get_format(
             if desired_hw == Some(fmt) {
                 return fmt;
             }
-            if sw_fallback.is_none()
-                && !matches!(
-                    fmt,
-                    ffi::AVPixelFormat::AV_PIX_FMT_D3D11
-                        | ffi::AVPixelFormat::AV_PIX_FMT_D3D11VA_VLD
-                        | ffi::AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX
-                        | ffi::AVPixelFormat::AV_PIX_FMT_VAAPI
-                        | ffi::AVPixelFormat::AV_PIX_FMT_CUDA
-                )
-            {
+            if sw_fallback.is_none() && is_sw_pix_fmt(fmt) {
                 sw_fallback = Some(fmt);
             }
             idx += 1;

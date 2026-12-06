@@ -14,7 +14,7 @@ pub use frame_pool::{
     VideoPixelFormat, compute_scaled_dimensions, compute_scaled_dimensions_bounded,
     create_frame_channel,
 };
-pub use runtime_loader::{ensure_ffmpeg_loaded, is_ffmpeg_loaded};
+pub use runtime_loader::{ensure_ffmpeg_loaded, ffmpeg_avutil_license, is_ffmpeg_loaded};
 pub use worker::{
     AtomicPlaybackTarget, AudioFrame, MediaCommand, MediaEngine, MediaStatus, MediaWakeHandle,
     PlaybackTargetSnapshot, RepaintCallback,

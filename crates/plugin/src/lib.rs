@@ -29,10 +29,12 @@ use video_player_sync::{
 };
 
 const FREE_PLAY_CMD_CAPACITY: usize = 16;
-const FREEWHEEL_WINDOW_SEC: f64 = 0.120;
-const FREEWHEEL_MIN_BLOCKS: u32 = 4;
-const FREEWHEEL_ENTER_IDLE_RATIO: f64 = 0.20;
-const FREEWHEEL_EXIT_IDLE_RATIO: f64 = 0.65;
+const FREEWHEEL_WINDOW_SEC: f64 = 0.450;
+const FREEWHEEL_MIN_BLOCKS: u32 = 8;
+const FREEWHEEL_ENTER_IDLE_RATIO: f64 = 0.15;
+const FREEWHEEL_EXIT_IDLE_RATIO: f64 = 0.60;
+const FREEWHEEL_INFERRED_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
+const FREEWHEEL_EXPLICIT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Detects faster-than-real-time ("freewheeling") host export calls when a DAW does not
 /// switch `ProcessMode` to `Offline`, using only timestamps and contiguous sample tracking.
@@ -190,14 +192,20 @@ impl SharedPluginState {
         let rate = SampleRate::new(self.host_sample_rate.load(Ordering::Acquire))
             .unwrap_or_else(|| SampleRate::new(48_000).expect("48000 is non-zero"));
         let notifier = self.repaint_notifier.clone();
-        let (engine, audio_rx, frame_rx) = MediaEngine::spawn(
+        match MediaEngine::spawn(
             rate,
             Arc::clone(&self.playback_target),
             Some(Arc::new(move || notifier.request_repaint())),
-        );
-        *self.pending_audio_rx.lock() = Some(audio_rx);
-        *self.pending_frame_rx.lock() = Some(frame_rx);
-        *engine_guard = Some(engine);
+        ) {
+            Ok((engine, audio_rx, frame_rx)) => {
+                *self.pending_audio_rx.lock() = Some(audio_rx);
+                *self.pending_frame_rx.lock() = Some(frame_rx);
+                *engine_guard = Some(engine);
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "failed to start media worker thread");
+            }
+        }
     }
 
     /// Persists `path` and dispatches asynchronous loading to the media worker.
@@ -517,7 +525,9 @@ impl Plugin for VideoPlayerPlugin {
 
         self.shared.ensure_media_engine_started();
         self.media_wake = self.shared.media_wake_handle();
-        prewarm_shared_wgpu_async();
+        if !is_explicit_offline {
+            prewarm_shared_wgpu_async();
+        }
         if let Some(rx) = self.shared.take_pending_audio_rx() {
             self.audio_rx = Some(rx);
         }
@@ -550,10 +560,11 @@ impl Plugin for VideoPlayerPlugin {
         self.audio_output.reset();
         self.freewheel.reset();
         self.apply_effective_offline_mode(self.explicit_offline_mode);
+        let preserved_pos = Seconds::clamped(self.shared.playback_target.playhead_seconds());
         self.shared
             .playback_target
             .publish_action(SyncAction::Paused {
-                position: Seconds::ZERO,
+                position: preserved_pos,
                 epoch: self.sync.epoch(),
             });
     }
@@ -569,14 +580,14 @@ impl Plugin for VideoPlayerPlugin {
         let path_gen = self.shared.params.video_path.restore_gen();
         if path_gen != self.last_dispatched_path_gen {
             self.last_dispatched_path_gen = path_gen;
-            if self.effective_offline_mode {
+            if self.explicit_offline_mode {
                 self.shared.sync_persisted_video_if_needed();
             } else {
                 context.execute_background(PluginBackgroundTask::SyncPersistedVideo);
             }
         }
 
-        if self.effective_offline_mode {
+        if self.explicit_offline_mode {
             let wake_ref = self.media_wake.as_ref();
             self.shared.playback_target.wait_for_offline_load(
                 || {
@@ -598,13 +609,16 @@ impl Plugin for VideoPlayerPlugin {
         let trim_gen = self.shared.params.free_play_trim.restore_gen();
         if trim_gen > 0 && (trim_gen != self.last_trim_restore_gen || media_changed) {
             self.last_trim_restore_gen = trim_gen;
-            if let Some((start_sec, end_sec)) = self.shared.params.free_play_trim.get() {
-                let action = self
-                    .sync
-                    .apply_free_play_command(FreePlayCommand::SetTrimRange {
-                        start: Seconds::clamped(start_sec),
-                        end: end_sec.map(Seconds::clamped),
-                    });
+            let (start, end) = match self.shared.params.free_play_trim.get() {
+                Some((start_sec, end_sec)) => {
+                    (Seconds::clamped(start_sec), end_sec.map(Seconds::clamped))
+                }
+                None => (Seconds::ZERO, None),
+            };
+            let action = self
+                .sync
+                .apply_free_play_command(FreePlayCommand::SetTrimRange { start, end });
+            if self.sync.mode() == PlaybackMode::FreePlay {
                 self.shared.playback_target.publish_action(action);
             }
         }
@@ -613,7 +627,9 @@ impl Plugin for VideoPlayerPlugin {
         for _ in 0..cmd_count {
             if let Ok(cmd) = self.free_play_cmd_rx.pop() {
                 let action = self.sync.apply_free_play_command(cmd);
-                self.shared.playback_target.publish_action(action);
+                if self.sync.mode() == PlaybackMode::FreePlay {
+                    self.shared.playback_target.publish_action(action);
+                }
             }
         }
 
@@ -695,6 +711,11 @@ impl Plugin for VideoPlayerPlugin {
             && let Some(rx) = self.audio_rx.as_mut()
         {
             let wake_ref = self.media_wake.as_ref();
+            let wait_timeout = if self.explicit_offline_mode {
+                FREEWHEEL_EXPLICIT_WAIT_TIMEOUT
+            } else {
+                FREEWHEEL_INFERRED_WAIT_TIMEOUT
+            };
             self.shared.playback_target.wait_for_offline_audio(
                 rx,
                 active_epoch,
@@ -706,7 +727,7 @@ impl Plugin for VideoPlayerPlugin {
                         w.wake();
                     }
                 },
-                Duration::from_secs(5),
+                wait_timeout,
             );
         }
 
@@ -777,6 +798,7 @@ struct CachedWgpuContext {
 static SHARED_WGPU: Mutex<Option<CachedWgpuContext>> = Mutex::new(None);
 static WGPU_INIT_LOCK: Mutex<()> = Mutex::new(());
 static WGPU_PREWARM_STARTED: AtomicBool = AtomicBool::new(false);
+static WGPU_DEVICE_LOST: AtomicBool = AtomicBool::new(false);
 
 fn should_use_cached_wgpu() -> bool {
     // OpenGL/WGL contexts are thread-local; fall back to CreateNew only if GL is explicitly forced.
@@ -832,7 +854,7 @@ fn get_or_init_shared_wgpu() -> Option<egui_wgpu::WgpuSetupExisting> {
         return None;
     }
 
-    {
+    if !WGPU_DEVICE_LOST.load(Ordering::Acquire) {
         let guard = SHARED_WGPU.lock();
         if let Some(ctx) = guard.as_ref() {
             return Some(egui_wgpu::WgpuSetupExisting {
@@ -845,6 +867,15 @@ fn get_or_init_shared_wgpu() -> Option<egui_wgpu::WgpuSetupExisting> {
     }
 
     let _init_guard = WGPU_INIT_LOCK.lock();
+    // Take and drop any invalidated context outside `SHARED_WGPU` so its `DeviceLostReason::Destroyed`
+    // callback can never contend on `SHARED_WGPU`.
+    let stale_ctx = if WGPU_DEVICE_LOST.swap(false, Ordering::AcqRel) {
+        SHARED_WGPU.lock().take()
+    } else {
+        None
+    };
+    drop(stale_ctx);
+
     {
         let guard = SHARED_WGPU.lock();
         if let Some(ctx) = guard.as_ref() {
@@ -889,13 +920,17 @@ fn get_or_init_shared_wgpu() -> Option<egui_wgpu::WgpuSetupExisting> {
     } else {
         egui_wgpu::wgpu::Features::empty()
     };
+    let max_texture_dimension_2d = adapter
+        .limits()
+        .max_texture_dimension_2d
+        .clamp(base_limits.max_texture_dimension_2d, 16_384);
 
     let (device, queue) =
         block_on_future(adapter.request_device(&egui_wgpu::wgpu::DeviceDescriptor {
             label: Some("frameline shared wgpu device"),
             required_features,
             required_limits: egui_wgpu::wgpu::Limits {
-                max_texture_dimension_2d: 4096,
+                max_texture_dimension_2d,
                 ..base_limits
             },
             memory_hints: egui_wgpu::wgpu::MemoryHints::Manual {
@@ -904,6 +939,17 @@ fn get_or_init_shared_wgpu() -> Option<egui_wgpu::WgpuSetupExisting> {
             ..Default::default()
         }))
         .ok()?;
+
+    device.on_uncaptured_error(Arc::new(|err| {
+        tracing::error!(error = %err, "wgpu uncaptured error on shared device");
+    }));
+    device.set_device_lost_callback(|reason, message| {
+        if !matches!(reason, egui_wgpu::wgpu::DeviceLostReason::Destroyed) {
+            tracing::error!(?reason, %message, "shared wgpu device lost; scheduling rebuild");
+            WGPU_DEVICE_LOST.store(true, Ordering::Release);
+            WGPU_PREWARM_STARTED.store(false, Ordering::Release);
+        }
+    });
 
     let mut guard = SHARED_WGPU.lock();
     let ctx = guard.get_or_insert(CachedWgpuContext {
@@ -1041,13 +1087,36 @@ mod tests {
             pos += block as i64;
         }
 
-        // 2. Back-to-back freewheeling (<0.2 ms host idle per block) engages within 120 ms and stays
-        //    engaged even when our own `process()` spends 10 ms waiting for the worker.
+        // 2. Short ~210 ms anticipative lookahead burst followed by 1x pacing must NOT trigger.
+        detector.reset();
+        pos = 0;
+        now = t0;
+        for _ in 0..18 {
+            assert!(
+                !detector.on_block_start(now, true, pos, block, rate),
+                "short anticipative burst should not trip inferred offline mode"
+            );
+            now += Duration::from_micros(200);
+            detector.on_block_end(now);
+            now += Duration::from_micros(50);
+            pos += block as i64;
+        }
+        for _ in 0..24 {
+            assert!(!detector.on_block_start(now, true, pos, block, rate));
+            now += Duration::from_micros(200);
+            detector.on_block_end(now);
+            now += block_dt;
+            pos += block as i64;
+        }
+        assert!(!detector.is_inferred_offline());
+
+        // 3. Sustained back-to-back freewheeling (<0.2 ms host idle per block) engages once
+        //    the >=450 ms window elapses and stays engaged even when `process()` blocks for 10 ms.
         detector.reset();
         pos = 0;
         now = t0;
         let mut engaged_at_sample = None;
-        for _ in 0..40 {
+        for _ in 0..64 {
             let inf = detector.on_block_start(now, true, pos, block, rate);
             if inf && engaged_at_sample.is_none() {
                 engaged_at_sample = Some(pos);
@@ -1060,13 +1129,13 @@ mod tests {
         let engaged =
             engaged_at_sample.expect("freewheel detector should trigger during fast export");
         assert!(
-            engaged <= 6_000,
-            "expected freewheel detection within ~120 ms (<6000 samples), got {engaged}"
+            engaged <= 25_000,
+            "expected freewheel detection within ~500 ms (<25000 samples), got {engaged}"
         );
         assert!(detector.is_inferred_offline());
 
-        // 3. Returning to 1x real-time pacing cleanly exits inferred offline mode.
-        for _ in 0..16 {
+        // 4. Returning to 1x real-time pacing cleanly exits inferred offline mode.
+        for _ in 0..80 {
             now += Duration::from_micros(200);
             detector.on_block_end(now);
             now += block_dt;
@@ -1078,7 +1147,7 @@ mod tests {
             "expected detector to exit inferred offline mode on return to 1x pacing"
         );
 
-        // 4. Stopping transport resets inferred offline immediately.
+        // 5. Stopping transport resets inferred offline immediately.
         detector.inferred_offline = true;
         assert!(!detector.on_block_start(now, false, pos, block, rate));
         assert!(!detector.is_inferred_offline());

@@ -60,11 +60,13 @@ mod windows_impl {
     use std::ffi::OsString;
     use std::num::NonZeroIsize;
     use std::os::windows::ffi::OsStringExt;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::path::PathBuf;
     use std::ptr;
     use std::sync::atomic::{AtomicBool, Ordering};
     use windows::Win32::Foundation::{
-        DRAGDROP_E_ALREADYREGISTERED, E_INVALIDARG, HWND, LPARAM, LRESULT, POINTL, RECT, WPARAM,
+        DRAGDROP_E_ALREADYREGISTERED, E_INVALIDARG, E_UNEXPECTED, HWND, LPARAM, LRESULT, POINTL,
+        RECT, WPARAM,
     };
     use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL};
     use windows::Win32::System::Ole::{
@@ -92,18 +94,24 @@ mod windows_impl {
         uid_subclass: usize,
         _ref_data: usize,
     ) -> LRESULT {
-        if msg == WM_DESTROY || msg == WM_NCDESTROY {
-            // SAFETY: Runs on the owning UI STA thread while `hwnd` is being destroyed;
-            // revoking here prevents leaked/dangling OLE drop targets when `nice-plug-egui`
-            // does not invoke `editor_closed`, and is safe if already revoked.
-            let _ = unsafe { RevokeDragDrop(hwnd) };
-            // SAFETY: Removes our subclass handler installed in `attach` using matching ID.
-            let _ = unsafe {
-                RemoveWindowSubclass(hwnd, Some(drop_revoke_subclass_proc), uid_subclass)
-            };
-        }
-        // SAFETY: Forwards message to the previous window subclass / default procedure.
-        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        catch_unwind(AssertUnwindSafe(|| {
+            if msg == WM_DESTROY || msg == WM_NCDESTROY {
+                // SAFETY: Runs on the owning UI STA thread while `hwnd` is being destroyed;
+                // revoking here prevents leaked/dangling OLE drop targets when `nice-plug-egui`
+                // does not invoke `editor_closed`, and is safe if already revoked.
+                let _ = unsafe { RevokeDragDrop(hwnd) };
+                // SAFETY: Removes our subclass handler installed in `attach` using matching ID.
+                let _ = unsafe {
+                    RemoveWindowSubclass(hwnd, Some(drop_revoke_subclass_proc), uid_subclass)
+                };
+            }
+            // SAFETY: Forwards message to the previous window subclass / default procedure.
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        }))
+        .unwrap_or_else(|_| {
+            tracing::error!("panic caught across Win32 subclass FFI boundary");
+            LRESULT(0)
+        })
     }
 
     pub(super) fn query_parent_and_child_client_sizes(
@@ -305,16 +313,22 @@ mod windows_impl {
             _pt: &POINTL,
             pdweffect: *mut DROPEFFECT,
         ) -> WinResult<()> {
-            let accepts = pdataobj.as_ref().is_some_and(has_hdrop_format);
-            self.accepts_drop.store(accepts, Ordering::Relaxed);
-            write_drop_effect(
-                pdweffect,
-                if accepts {
-                    DROPEFFECT_COPY
-                } else {
-                    DROPEFFECT_NONE
-                },
-            )
+            catch_unwind(AssertUnwindSafe(|| {
+                let accepts = pdataobj.as_ref().is_some_and(has_hdrop_format);
+                self.accepts_drop.store(accepts, Ordering::Relaxed);
+                write_drop_effect(
+                    pdweffect,
+                    if accepts {
+                        DROPEFFECT_COPY
+                    } else {
+                        DROPEFFECT_NONE
+                    },
+                )
+            }))
+            .unwrap_or_else(|_| {
+                let _ = write_drop_effect(pdweffect, DROPEFFECT_NONE);
+                Err(E_UNEXPECTED.into())
+            })
         }
 
         fn DragOver(
@@ -323,20 +337,29 @@ mod windows_impl {
             _pt: &POINTL,
             pdweffect: *mut DROPEFFECT,
         ) -> WinResult<()> {
-            let accepts = self.accepts_drop.load(Ordering::Relaxed);
-            write_drop_effect(
-                pdweffect,
-                if accepts {
-                    DROPEFFECT_COPY
-                } else {
-                    DROPEFFECT_NONE
-                },
-            )
+            catch_unwind(AssertUnwindSafe(|| {
+                let accepts = self.accepts_drop.load(Ordering::Relaxed);
+                write_drop_effect(
+                    pdweffect,
+                    if accepts {
+                        DROPEFFECT_COPY
+                    } else {
+                        DROPEFFECT_NONE
+                    },
+                )
+            }))
+            .unwrap_or_else(|_| {
+                let _ = write_drop_effect(pdweffect, DROPEFFECT_NONE);
+                Err(E_UNEXPECTED.into())
+            })
         }
 
         fn DragLeave(&self) -> WinResult<()> {
-            self.accepts_drop.store(false, Ordering::Relaxed);
-            Ok(())
+            catch_unwind(AssertUnwindSafe(|| {
+                self.accepts_drop.store(false, Ordering::Relaxed);
+                Ok(())
+            }))
+            .unwrap_or_else(|_| Err(E_UNEXPECTED.into()))
         }
 
         fn Drop(
@@ -346,31 +369,38 @@ mod windows_impl {
             _pt: &POINTL,
             pdweffect: *mut DROPEFFECT,
         ) -> WinResult<()> {
-            self.accepts_drop.store(false, Ordering::Relaxed);
-            let Some(data_obj) = pdataobj.as_ref() else {
+            catch_unwind(AssertUnwindSafe(|| {
+                self.accepts_drop.store(false, Ordering::Relaxed);
+                let Some(data_obj) = pdataobj.as_ref() else {
+                    let _ = write_drop_effect(pdweffect, DROPEFFECT_NONE);
+                    return Err(E_INVALIDARG.into());
+                };
+
+                let fmt = hdrop_format();
+                // SAFETY: `data_obj` is a valid COM `IDataObject` pointer passed by OLE for the
+                // duration of `Drop`, and `fmt` describes `CF_HDROP` via `TYMED_HGLOBAL`.
+                let mut medium = unsafe { data_obj.GetData(&fmt) }?;
+
+                let dropped_path = extract_first_file_from_hdrop(&medium);
+                // SAFETY: `medium` was populated by `IDataObject::GetData` above and must be
+                // released exactly once regardless of whether extraction succeeded.
+                unsafe { ReleaseStgMedium(&mut medium) };
+
+                if let Some(path) = dropped_path {
+                    let _ = write_drop_effect(pdweffect, DROPEFFECT_COPY);
+                    // Defer file metadata checks to the media worker so slow/offline shares
+                    // cannot block the DAW UI/OLE thread.
+                    (self.on_drop)(path);
+                } else {
+                    let _ = write_drop_effect(pdweffect, DROPEFFECT_NONE);
+                }
+                Ok(())
+            }))
+            .unwrap_or_else(|_| {
+                tracing::error!("panic caught across IDropTarget::Drop COM FFI boundary");
                 let _ = write_drop_effect(pdweffect, DROPEFFECT_NONE);
-                return Err(E_INVALIDARG.into());
-            };
-
-            let fmt = hdrop_format();
-            // SAFETY: `data_obj` is a valid COM `IDataObject` pointer passed by OLE for the
-            // duration of `Drop`, and `fmt` describes `CF_HDROP` via `TYMED_HGLOBAL`.
-            let mut medium = unsafe { data_obj.GetData(&fmt) }?;
-
-            let dropped_path = extract_first_file_from_hdrop(&medium);
-            // SAFETY: `medium` was populated by `IDataObject::GetData` above and must be
-            // released exactly once regardless of whether extraction succeeded.
-            unsafe { ReleaseStgMedium(&mut medium) };
-
-            if let Some(path) = dropped_path
-                && path.is_file()
-            {
-                let _ = write_drop_effect(pdweffect, DROPEFFECT_COPY);
-                (self.on_drop)(path);
-            } else {
-                let _ = write_drop_effect(pdweffect, DROPEFFECT_NONE);
-            }
-            Ok(())
+                Err(E_UNEXPECTED.into())
+            })
         }
     }
 

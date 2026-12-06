@@ -175,7 +175,8 @@ fn daw_sync_chunked_variable_blocks_play_continuously_without_stalls() {
     let rate = SampleRate::new(host_hz).unwrap();
     let params = VideoPlayerParams::default();
     let target = Arc::new(AtomicPlaybackTarget::new());
-    let (engine, mut audio_rx, mut frame_rx) = MediaEngine::spawn(rate, Arc::clone(&target), None);
+    let (engine, mut audio_rx, mut frame_rx) =
+        MediaEngine::spawn(rate, Arc::clone(&target), None).expect("spawn media worker");
     engine
         .send_command(MediaCommand::SetViewportHint {
             width: 640,
@@ -318,7 +319,8 @@ fn free_play_pause_resume_and_loop_stay_continuous() {
     let rate = SampleRate::new(host_hz).unwrap();
     let params = VideoPlayerParams::default();
     let target = Arc::new(AtomicPlaybackTarget::new());
-    let (engine, mut audio_rx, mut frame_rx) = MediaEngine::spawn(rate, Arc::clone(&target), None);
+    let (engine, mut audio_rx, mut frame_rx) =
+        MediaEngine::spawn(rate, Arc::clone(&target), None).expect("spawn media worker");
     engine
         .send_command(MediaCommand::LoadFile(mp4))
         .expect("load loop mp4");
@@ -692,7 +694,8 @@ fn offline_mode_renders_sample_accurate_audio_from_sample_zero_without_fade_or_d
     let params = VideoPlayerParams::default();
     let target = Arc::new(AtomicPlaybackTarget::new());
     target.set_offline_mode(true);
-    let (engine, mut audio_rx, _frame_rx) = MediaEngine::spawn(rate, Arc::clone(&target), None);
+    let (engine, mut audio_rx, _frame_rx) =
+        MediaEngine::spawn(rate, Arc::clone(&target), None).expect("spawn media worker");
     let wake = engine.wake_handle();
 
     engine

@@ -82,6 +82,14 @@ pub enum MediaError {
     #[error("media worker thread disconnected")]
     WorkerDisconnected,
 
+    /// Failed to spawn the background media worker thread.
+    #[error("failed to spawn media worker thread: {source}")]
+    WorkerSpawnFailed {
+        /// Underlying OS thread creation error.
+        #[source]
+        source: std::io::Error,
+    },
+
     /// Uncategorized FFmpeg wrapper error.
     #[error("ffmpeg error: {0}")]
     Ffmpeg(#[from] ffmpeg_next::Error),

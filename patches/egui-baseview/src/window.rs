@@ -315,7 +315,7 @@ impl Frame {
     /// Note that all egui painting is deferred to after the call to App::ui
     /// (egui only collects egui::Shapes and then egui-baseview paints them all in
     /// one go later on).
-    #[cfg(feature = "opengl")]
+    #[cfg(all(feature = "opengl", not(feature = "wgpu")))]
     pub fn gl(&self) -> &std::sync::Arc<egui_glow::glow::Context> {
         &self.renderer.glow_context
     }
@@ -500,7 +500,7 @@ impl<A: App> EguiWindow<A> {
 
         options.parent = settings.parent;
 
-        #[cfg(feature = "opengl")]
+        #[cfg(all(feature = "opengl", not(feature = "wgpu")))]
         let options = { options.with_gl_config(Some(settings.graphics.gl_config.clone())) };
 
         Window::create_with_host(
@@ -778,9 +778,10 @@ impl<A: App> WindowHandler for EguiWindow<A> {
 
         egui_input.screen_rect = Some(screen_rect);
 
-        let viewport_info = egui_input.viewports.get_mut(&self.viewport_id).unwrap();
-        viewport_info.native_pixels_per_point = Some(new_size.scale_factor as f32);
-        viewport_info.inner_rect = Some(screen_rect);
+        if let Some(viewport_info) = egui_input.viewports.get_mut(&self.viewport_id) {
+            viewport_info.native_pixels_per_point = Some(new_size.scale_factor as f32);
+            viewport_info.inner_rect = Some(screen_rect);
+        }
 
         self.system_scale_factor.set(new_size.scale_factor);
 
@@ -807,7 +808,7 @@ impl<A: App> WindowHandler for EguiWindow<A> {
             baseview::Event::Mouse(baseview::MouseEvent::ButtonPressed { .. })
         ) && !self.window.has_focus()
         {
-            self.window.focus().unwrap();
+            let _ = self.window.focus();
         }
 
         let mut egui_input = self.egui_input.borrow_mut();
@@ -965,19 +966,15 @@ impl<A: App> WindowHandler for EguiWindow<A> {
             baseview::Event::Window(event) => match event {
                 baseview::WindowEvent::Focused => {
                     egui_input.events.push(egui::Event::WindowFocused(true));
-                    egui_input
-                        .viewports
-                        .get_mut(&self.viewport_id)
-                        .unwrap()
-                        .focused = Some(true);
+                    if let Some(viewport_info) = egui_input.viewports.get_mut(&self.viewport_id) {
+                        viewport_info.focused = Some(true);
+                    }
                 }
                 baseview::WindowEvent::Unfocused => {
                     egui_input.events.push(egui::Event::WindowFocused(false));
-                    egui_input
-                        .viewports
-                        .get_mut(&self.viewport_id)
-                        .unwrap()
-                        .focused = Some(false);
+                    if let Some(viewport_info) = egui_input.viewports.get_mut(&self.viewport_id) {
+                        viewport_info.focused = Some(false);
+                    }
                 }
                 baseview::WindowEvent::WillClose => {}
                 _ => {}
@@ -993,8 +990,13 @@ impl<A: App> WindowHandler for EguiWindow<A> {
         // This allows DAW shortcuts (spacebar, etc.) to pass through when no text field is focused
         match &event {
             baseview::Event::Keyboard(_) => {
-                let egui_ctx = &self.inner.borrow().egui_ctx;
-                if return_status == EventStatus::Captured && !egui_ctx.egui_wants_keyboard_input() {
+                let inner = self.inner.borrow();
+                let key_capture_explicit =
+                    matches!(inner.frame.key_capture, KeyCapture::CaptureKeys(_));
+                if return_status == EventStatus::Captured
+                    && !key_capture_explicit
+                    && !inner.egui_ctx.egui_wants_keyboard_input()
+                {
                     EventStatus::Ignored
                 } else {
                     return_status

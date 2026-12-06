@@ -263,7 +263,8 @@ fn worker_delivers_frames_and_audio_end_to_end() {
         Some(Arc::new(move || {
             repaints_cb.fetch_add(1, Ordering::Relaxed);
         })),
-    );
+    )
+    .expect("spawn media worker");
 
     let play_epoch = TimelineEpoch::INITIAL.next();
     target.publish_action(SyncAction::Seek {
@@ -454,7 +455,8 @@ fn chunk_interleaved_mp4_streams_audio_continuously_without_stalls() {
     let host_hz = 48_000_u32;
     let rate = SampleRate::new(host_hz).unwrap();
     let target = Arc::new(AtomicPlaybackTarget::new());
-    let (engine, mut audio_rx, mut frame_rx) = MediaEngine::spawn(rate, Arc::clone(&target), None);
+    let (engine, mut audio_rx, mut frame_rx) =
+        MediaEngine::spawn(rate, Arc::clone(&target), None).expect("spawn media worker");
     engine
         .send_command(MediaCommand::SetViewportHint {
             width: 640,
@@ -954,6 +956,119 @@ fn seek_to_zero_preserves_aac_priming_samples_from_sample_zero() {
         max_diff_audio_only < 1e-4,
         "audio-only offline batch decode mismatched fresh decode: max_diff={max_diff_audio_only}"
     );
+}
+
+#[test]
+fn linked_ffmpeg_reports_lgpl_license() {
+    let license = video_player_media::ffmpeg_avutil_license().expect("query libavutil license");
+    assert!(
+        license.starts_with("LGPL"),
+        "expected LGPL FFmpeg build, got '{license}'"
+    );
+}
+
+#[test]
+fn seek_zero_preserves_opening_video_when_audio_stream_is_delayed() {
+    let dir = TempDirGuard::new("delayed_audio_seek_zero");
+    let mp4 = dir.path().join("delayed_audio.mp4");
+    let ffmpeg = find_ffmpeg_cli();
+    let status = Command::new(&ffmpeg)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2.0:size=320x240:rate=24",
+            "-f",
+            "lavfi",
+            "-itsoffset",
+            "1.0",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=1.0",
+            "-c:v",
+            "mpeg4",
+            "-q:v",
+            "5",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-b:a",
+            "128k",
+        ])
+        .arg(&mp4)
+        .status()
+        .expect("run ffmpeg CLI to synthesize delayed-audio mp4");
+    assert!(status.success(), "delayed-audio fixture generation failed");
+
+    let rate_48k = SampleRate::new(48_000).unwrap();
+    let mut dec = MediaDecoder::open(&mp4, rate_48k, (320, 240)).expect("open delayed-audio mp4");
+    let mut recycle = Vec::new();
+    let mut v_warmup = Vec::new();
+    let mut a_warmup = Vec::new();
+    for _ in 0..8 {
+        if !dec
+            .decode_next_batch(&mut v_warmup, &mut recycle, &mut a_warmup)
+            .expect("warmup decode")
+        {
+            break;
+        }
+        for vf in v_warmup.drain(..) {
+            seek_dec_recycle_unused(&mut recycle, vf.data);
+        }
+    }
+
+    let (mut frame_pub, mut frame_rx) = create_frame_channel();
+    let mut seek_audio = Vec::new();
+    let landed = dec
+        .seek_and_land(
+            Seconds::ZERO,
+            TimelineEpoch::INITIAL.next(),
+            false,
+            &mut frame_pub,
+            &mut seek_audio,
+            &mut recycle,
+        )
+        .expect("seek(0.0) on delayed-audio mp4")
+        .expect("landed opening video frame");
+    assert!(
+        landed < 0.20,
+        "seek(0.0) jumped past opening video because audio started late: landed={landed:.3}s"
+    );
+    let published = frame_rx.poll_latest().expect("published opening frame");
+    assert!(published.has_valid_data());
+}
+
+#[test]
+fn worker_rejects_directory_path_without_panicking() {
+    let dir = TempDirGuard::new("reject_dir_load");
+    let rate_48k = SampleRate::new(48_000).unwrap();
+    let target = Arc::new(AtomicPlaybackTarget::new());
+    let (engine, _audio_rx, _frame_rx) =
+        MediaEngine::spawn(rate_48k, Arc::clone(&target), None).expect("spawn media worker");
+
+    engine
+        .send_command(MediaCommand::LoadFile(dir.path().to_path_buf()))
+        .expect("send LoadFile(dir)");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_error = false;
+    while Instant::now() < deadline {
+        if matches!(engine.status(), MediaStatus::Error { .. }) {
+            saw_error = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        saw_error,
+        "expected MediaStatus::Error when loading directory"
+    );
+    assert_eq!(target.pending_loads(), 0);
 }
 
 fn seek_dec_recycle_unused(pool: &mut Vec<Vec<u8>>, buf: Vec<u8>) {

@@ -564,14 +564,15 @@ pub struct MediaEngine {
 impl MediaEngine {
     /// Spawns the media worker thread and returns `(MediaEngine, audio_rx, frame_rx)`.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics only if the operating system fails to spawn the worker thread.
+    /// Returns [`MediaError::WorkerSpawnFailed`] if the operating system fails to spawn the
+    /// worker thread.
     pub fn spawn(
         host_sample_rate: SampleRate,
         playback_target: Arc<AtomicPlaybackTarget>,
         repaint_cb: Option<RepaintCallback>,
-    ) -> (Self, rtrb::Consumer<AudioFrame>, FrameReceiver) {
+    ) -> Result<(Self, rtrb::Consumer<AudioFrame>, FrameReceiver), MediaError> {
         let (audio_tx, audio_rx) = rtrb::RingBuffer::<AudioFrame>::new(AUDIO_RING_CAPACITY_FRAMES);
         let (frame_pub, frame_rx) = create_frame_channel();
         let (cmd_tx, cmd_rx) = bounded(COMMAND_CHANNEL_CAPACITY);
@@ -596,7 +597,7 @@ impl MediaEngine {
         let handle = thread::Builder::new()
             .name("video-player-media-worker".to_string())
             .spawn(move || worker_ctx.run())
-            .expect("failed to spawn media worker thread");
+            .map_err(|source| MediaError::WorkerSpawnFailed { source })?;
 
         let engine = Self {
             cmd_tx,
@@ -607,7 +608,7 @@ impl MediaEngine {
             worker_thread: Some(handle),
         };
 
-        (engine, audio_rx, frame_rx)
+        Ok((engine, audio_rx, frame_rx))
     }
 
     /// Sends a command to the media worker without blocking on coalesced viewport hints.
@@ -1158,6 +1159,22 @@ impl WorkerContext {
             }
             MediaCommand::LoadFile(path) => {
                 state.clear_queues();
+                if !path.is_file() {
+                    state.decoder = None;
+                    state.release_memory();
+                    self.playback_target.finish_load(false);
+                    self.playback_target
+                        .mark_worker_audio_eof(self.playback_target.active_epoch());
+                    self.playback_target.notify_offline_progress();
+                    self.frame_pub
+                        .clear_and_release(self.playback_target.active_epoch());
+                    self.set_status(MediaStatus::Error {
+                        path: Some(path),
+                        message: "Path is not a readable media file".to_string(),
+                    });
+                    self.notify_repaint();
+                    return true;
+                }
                 self.set_status(MediaStatus::Loading { path: path.clone() });
                 self.notify_repaint();
 

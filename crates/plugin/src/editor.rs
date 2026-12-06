@@ -427,6 +427,17 @@ impl VideoPlayerApp {
         }
     }
 
+    fn end_knob_drag_if_active(&mut self) {
+        if self.knob_dragging {
+            self.knob_dragging = false;
+            if let Some(gui_ctx) = &self.gui_context {
+                gui_ctx
+                    .param_setter()
+                    .end_set_parameter(&self.shared.params.video_gain_db);
+            }
+        }
+    }
+
     fn sync_host_window_size(&mut self, ui: &mut Ui, frame: &Frame) {
         if matches!(self.host_size_sync, HostSizeSync::Idle) {
             return;
@@ -2291,6 +2302,7 @@ impl NiceEguiApp for VideoPlayerApp {
     }
 
     fn editor_closed(&mut self) {
+        self.end_knob_drag_if_active();
         if let Some(rx) = self.frame_rx.take() {
             self.shared.return_frame_rx(rx);
         }
@@ -2311,6 +2323,7 @@ impl NiceEguiApp for VideoPlayerApp {
 
 impl Drop for VideoPlayerApp {
     fn drop(&mut self) {
+        self.end_knob_drag_if_active();
         if let Some(rx) = self.frame_rx.take() {
             self.shared.return_frame_rx(rx);
         }

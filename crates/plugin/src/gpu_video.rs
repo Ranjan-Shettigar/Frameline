@@ -176,7 +176,7 @@ impl ReusableTexture {
         label: &str,
         spec: PlaneTextureSpec,
         usage: wgpu::TextureUsages,
-    ) -> &'a Self {
+    ) -> (&'a Self, bool) {
         let needs_recreate = slot.as_ref().is_none_or(|cur| {
             cur.spec.width != spec.width
                 || cur.spec.height != spec.height
@@ -204,7 +204,10 @@ impl ReusableTexture {
                 view,
             });
         }
-        slot.as_ref().expect("reusable texture populated")
+        (
+            slot.as_ref().expect("reusable texture populated"),
+            needs_recreate,
+        )
     }
 }
 
@@ -232,6 +235,8 @@ pub struct GpuVideoPresenter {
     plane_y: Option<ReusableTexture>,
     plane_u: Option<ReusableTexture>,
     plane_v: Option<ReusableTexture>,
+    plane_version: u64,
+    cached_bind_group: Option<(UploadMode, u64, wgpu::BindGroup)>,
 
     output_target: Option<ReusableTexture>,
     registered_id: Option<TextureId>,
@@ -340,6 +345,8 @@ impl GpuVideoPresenter {
             plane_y: None,
             plane_u: None,
             plane_v: None,
+            plane_version: 0,
+            cached_bind_group: None,
             output_target: None,
             registered_id: None,
             last_uploaded_gen: 0,
@@ -370,6 +377,8 @@ impl GpuVideoPresenter {
         self.plane_y = None;
         self.plane_u = None;
         self.plane_v = None;
+        self.plane_version = 0;
+        self.cached_bind_group = None;
         self.last_uploaded_gen = 0;
         self.last_size = (0, 0);
     }
@@ -403,11 +412,25 @@ impl GpuVideoPresenter {
             return self.current_texture();
         }
 
+        let upload_mode = UploadMode::from_format(frame.layout.format, self.supports_16bit_norm);
+        match upload_mode {
+            None => {
+                if frame.plane_slice(0).is_none() {
+                    return self.current_texture();
+                }
+            }
+            Some(mode) => {
+                if !validate_yuv_planes(frame, mode) {
+                    return self.current_texture();
+                }
+            }
+        }
+
         let target_changed = self
             .output_target
             .as_ref()
             .is_none_or(|cur| cur.spec.width != frame.width || cur.spec.height != frame.height);
-        let target = ReusableTexture::ensure(
+        let (target, _) = ReusableTexture::ensure(
             &mut self.output_target,
             &render_state.device,
             "frameline_video_rgba8_output",
@@ -444,7 +467,6 @@ impl GpuVideoPresenter {
         }
         drop(renderer_guard);
 
-        let upload_mode = UploadMode::from_format(frame.layout.format, self.supports_16bit_norm);
         match upload_mode {
             None => {
                 let Some(rgba_bytes) = frame.plane_slice(0) else {
@@ -471,7 +493,9 @@ impl GpuVideoPresenter {
                 );
             }
             Some(mode) => {
-                self.upload_yuv_and_render(render_state, frame, mode);
+                if !self.upload_yuv_and_render(render_state, frame, mode) {
+                    return self.current_texture();
+                }
             }
         }
 
@@ -485,7 +509,32 @@ impl GpuVideoPresenter {
         render_state: &RenderState,
         frame: &DecodedFrame,
         mode: UploadMode,
-    ) {
+    ) -> bool {
+        let Some((yw, yh, _)) = frame.layout.plane_dimensions(frame.width, frame.height, 0) else {
+            return false;
+        };
+        let Some(y_bytes) = frame.plane_slice(0) else {
+            return false;
+        };
+        let Some((uw, uh, _)) = frame.layout.plane_dimensions(frame.width, frame.height, 1) else {
+            return false;
+        };
+        let Some(u_bytes) = frame.plane_slice(1) else {
+            return false;
+        };
+        let v_plane = if mode == UploadMode::Yuv420p {
+            let Some((vw, vh, _)) = frame.layout.plane_dimensions(frame.width, frame.height, 2)
+            else {
+                return false;
+            };
+            let Some(v_bytes) = frame.plane_slice(2) else {
+                return false;
+            };
+            Some((vw, vh, v_bytes))
+        } else {
+            None
+        };
+
         let device = &render_state.device;
         let queue = &render_state.queue;
 
@@ -509,13 +558,9 @@ impl GpuVideoPresenter {
             UploadMode::P010Uint => (wgpu::TextureFormat::R16Uint, wgpu::TextureFormat::Rg16Uint),
         };
 
-        let Some((yw, yh, _)) = frame.layout.plane_dimensions(frame.width, frame.height, 0) else {
-            return;
-        };
-        let Some(y_bytes) = frame.plane_slice(0) else {
-            return;
-        };
-        let y_tex = ReusableTexture::ensure(
+        let mut plane_recreated = false;
+
+        let (y_tex, y_rec) = ReusableTexture::ensure(
             &mut self.plane_y,
             device,
             "frameline_yuv_y",
@@ -526,6 +571,7 @@ impl GpuVideoPresenter {
             },
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         );
+        plane_recreated |= y_rec;
         upload_plane(
             queue,
             &y_tex.texture,
@@ -535,18 +581,12 @@ impl GpuVideoPresenter {
             yh,
         );
 
-        let Some((uw, uh, _)) = frame.layout.plane_dimensions(frame.width, frame.height, 1) else {
-            return;
-        };
-        let Some(u_bytes) = frame.plane_slice(1) else {
-            return;
-        };
         let u_plane_fmt = if mode == UploadMode::Yuv420p {
             wgpu::TextureFormat::R8Unorm
         } else {
             uv_fmt
         };
-        let u_tex = ReusableTexture::ensure(
+        let (u_tex, u_rec) = ReusableTexture::ensure(
             &mut self.plane_u,
             device,
             "frameline_yuv_u_or_uv",
@@ -557,6 +597,7 @@ impl GpuVideoPresenter {
             },
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         );
+        plane_recreated |= u_rec;
         upload_plane(
             queue,
             &u_tex.texture,
@@ -566,15 +607,8 @@ impl GpuVideoPresenter {
             uh,
         );
 
-        if mode == UploadMode::Yuv420p {
-            let Some((vw, vh, _)) = frame.layout.plane_dimensions(frame.width, frame.height, 2)
-            else {
-                return;
-            };
-            let Some(v_bytes) = frame.plane_slice(2) else {
-                return;
-            };
-            let v_tex = ReusableTexture::ensure(
+        if let Some((vw, vh, v_bytes)) = v_plane {
+            let (v_tex, v_rec) = ReusableTexture::ensure(
                 &mut self.plane_v,
                 device,
                 "frameline_yuv_v",
@@ -585,6 +619,7 @@ impl GpuVideoPresenter {
                 },
                 wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             );
+            plane_recreated |= v_rec;
             upload_plane(
                 queue,
                 &v_tex.texture,
@@ -595,37 +630,28 @@ impl GpuVideoPresenter {
             );
         }
 
-        let y_view = &self.plane_y.as_ref().expect("plane_y uploaded").view;
-        let u_view = &self.plane_u.as_ref().expect("plane_u uploaded").view;
-        let v_view = self
-            .plane_v
-            .as_ref()
-            .filter(|_| mode == UploadMode::Yuv420p)
-            .map_or(&self.dummy_r8_view, |t| &t.view);
+        if plane_recreated {
+            self.plane_version = self.plane_version.wrapping_add(1);
+            self.cached_bind_group = None;
+        }
 
-        let bind_group = match mode {
-            UploadMode::P010Uint => device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("frameline_p010_uint_bg"),
-                layout: &self.p010_uint_bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(y_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(u_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: self.uniform_buffer.as_entire_binding(),
-                    },
-                ],
-            }),
-            UploadMode::Nv12 | UploadMode::Yuv420p | UploadMode::P010Unorm => device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("frameline_yuv_unorm_bg"),
-                    layout: &self.unorm_bind_group_layout,
+        let reuse_bg = self
+            .cached_bind_group
+            .as_ref()
+            .is_some_and(|(m, ver, _)| *m == mode && *ver == self.plane_version);
+        if !reuse_bg {
+            let y_view = &self.plane_y.as_ref().expect("plane_y uploaded").view;
+            let u_view = &self.plane_u.as_ref().expect("plane_u uploaded").view;
+            let v_view = self
+                .plane_v
+                .as_ref()
+                .filter(|_| mode == UploadMode::Yuv420p)
+                .map_or(&self.dummy_r8_view, |t| &t.view);
+
+            let bind_group = match mode {
+                UploadMode::P010Uint => device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("frameline_p010_uint_bg"),
+                    layout: &self.p010_uint_bind_group_layout,
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
@@ -637,23 +663,47 @@ impl GpuVideoPresenter {
                         },
                         wgpu::BindGroupEntry {
                             binding: 2,
-                            resource: wgpu::BindingResource::TextureView(v_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
                             resource: self.uniform_buffer.as_entire_binding(),
                         },
                     ],
                 }),
-        };
+                UploadMode::Nv12 | UploadMode::Yuv420p | UploadMode::P010Unorm => device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("frameline_yuv_unorm_bg"),
+                        layout: &self.unorm_bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(y_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(u_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(v_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: self.uniform_buffer.as_entire_binding(),
+                            },
+                        ],
+                    }),
+            };
+            self.cached_bind_group = Some((mode, self.plane_version, bind_group));
+        }
 
         self.ensure_pipeline(device, mode);
         let Some(target) = &self.output_target else {
-            return;
+            return false;
+        };
+        let Some((_, _, bind_group)) = &self.cached_bind_group else {
+            return false;
         };
         let pipeline = match mode {
             UploadMode::Nv12 | UploadMode::P010Unorm => {
@@ -694,10 +744,11 @@ impl GpuVideoPresenter {
                 multiview_mask: None,
             });
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
         queue.submit(std::iter::once(encoder.finish()));
+        true
     }
 
     fn ensure_pipeline(&mut self, device: &wgpu::Device, mode: UploadMode) {
@@ -750,6 +801,32 @@ impl GpuVideoPresenter {
             _ => {}
         }
     }
+}
+
+fn validate_yuv_planes(frame: &DecodedFrame, mode: UploadMode) -> bool {
+    if frame
+        .layout
+        .plane_dimensions(frame.width, frame.height, 0)
+        .is_none()
+        || frame.plane_slice(0).is_none()
+        || frame
+            .layout
+            .plane_dimensions(frame.width, frame.height, 1)
+            .is_none()
+        || frame.plane_slice(1).is_none()
+    {
+        return false;
+    }
+    if mode == UploadMode::Yuv420p
+        && (frame
+            .layout
+            .plane_dimensions(frame.width, frame.height, 2)
+            .is_none()
+            || frame.plane_slice(2).is_none())
+    {
+        return false;
+    }
+    true
 }
 
 fn bgl_texture_entry(
@@ -1049,6 +1126,45 @@ mod tests {
             "unexpected NV12 white pixel: {px_nv12:?}"
         );
 
+        // Same-dimension second NV12 frame reuses plane textures and cached bind group.
+        let plane_ver_before = presenter.plane_version;
+        let bg_ver_before = presenter
+            .cached_bind_group
+            .as_ref()
+            .expect("cached bind group created")
+            .1;
+        assert_eq!(bg_ver_before, plane_ver_before);
+
+        let mut nv12_same_size = nv12_frame.clone();
+        nv12_same_size.generation = 2;
+        presenter
+            .present_frame(&render_state, &nv12_same_size)
+            .expect("second same-size nv12 present");
+        assert_eq!(presenter.plane_version, plane_ver_before);
+        assert_eq!(
+            presenter
+                .cached_bind_group
+                .as_ref()
+                .expect("cached bind group kept")
+                .1,
+            plane_ver_before
+        );
+
+        // Truncated/invalid YUV frame must not register garbage or overwrite last_uploaded_gen.
+        let mut corrupt_nv12 = DecodedFrame {
+            width: 8,
+            height: 8,
+            pts_sec: 0.05,
+            epoch: TimelineEpoch::INITIAL,
+            generation: 99,
+            layout: VideoFrameLayout::nv12(8, 8, VideoColorSpace::Bt709, VideoColorRange::Limited),
+            data: vec![0_u8; 16],
+        };
+        corrupt_nv12.layout.plane_offsets[1] = 9999;
+        let kept = presenter.present_frame(&render_state, &corrupt_nv12);
+        assert_eq!(kept, Some((tex_id, (5, 3))));
+        assert_eq!(presenter.last_uploaded_gen, 2);
+
         // 2. Render 4x4 YUV420P full-range black frame: (0, 128, 128) -> (0,0,0)
         let mut yuv420_data = vec![0_u8; 4 * 4];
         yuv420_data.extend(std::iter::repeat_n(128_u8, 2 * 2 * 2));
@@ -1057,7 +1173,7 @@ mod tests {
             height: 4,
             pts_sec: 0.1,
             epoch: TimelineEpoch::INITIAL,
-            generation: 2,
+            generation: 3,
             layout: VideoFrameLayout::yuv420p(4, 4, VideoColorSpace::Bt601, VideoColorRange::Full),
             data: yuv420_data,
         };
@@ -1091,7 +1207,7 @@ mod tests {
             height: 4,
             pts_sec: 0.2,
             epoch: TimelineEpoch::INITIAL,
-            generation: 3,
+            generation: 4,
             layout: VideoFrameLayout::p010(4, 4, VideoColorSpace::Bt2020, VideoColorRange::Limited),
             data: p010_data,
         };
@@ -1111,7 +1227,7 @@ mod tests {
             height: 2,
             pts_sec: 0.3,
             epoch: TimelineEpoch::INITIAL,
-            generation: 4,
+            generation: 5,
             layout: VideoFrameLayout::rgba8(2),
             data: [12_u8, 34, 56, 255].repeat(4),
         };
@@ -1125,6 +1241,7 @@ mod tests {
         // 5. Clear frees the native egui TextureId cleanly.
         presenter.clear(&render_state);
         assert!(render_state.renderer.read().texture(&tex_id).is_none());
+        assert!(presenter.cached_bind_group.is_none());
     }
 
     fn readback_first_pixel(render_state: &RenderState, target: &ReusableTexture) -> [u8; 4] {

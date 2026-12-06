@@ -19,6 +19,25 @@ pub fn is_ffmpeg_loaded() -> bool {
     INIT.get().is_some()
 }
 
+/// Returns the `libavutil` build license string reported by the loaded FFmpeg runtime.
+///
+/// # Errors
+///
+/// Returns [`MediaError`] if FFmpeg DLL loading or initialization fails.
+pub fn ffmpeg_avutil_license() -> Result<String, MediaError> {
+    ensure_ffmpeg_loaded()?;
+    // SAFETY: `ensure_ffmpeg_loaded()` succeeded and `avutil_license()` returns a
+    // static NUL-terminated ASCII C string owned by `libavutil`.
+    let ptr = unsafe { ffmpeg_next::ffi::avutil_license() };
+    if ptr.is_null() {
+        return Ok(String::new());
+    }
+    // SAFETY: `ptr` is non-null and NUL-terminated per FFmpeg's `avutil_license()` API.
+    Ok(unsafe { std::ffi::CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned())
+}
+
 /// Ensures FFmpeg runtime DLLs are loaded and `ffmpeg_next::init()` has succeeded.
 ///
 /// # Errors
