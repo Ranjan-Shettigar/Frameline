@@ -18,22 +18,50 @@ const BUNDLED_VST3_NAME: &str = "Frameline.vst3";
 const BUNDLED_CLAP_NAME: &str = "Frameline.clap";
 
 fn main() -> nice_plug_xtask::Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let is_bundle = args.first().map(String::as_str) == Some("bundle");
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let is_bundle = raw_args.first().map(String::as_str) == Some("bundle");
+    let prepared_args = prepare_xtask_args(&raw_args);
 
-    nice_plug_xtask::main_with_args("cargo xtask", args.clone())?;
+    nice_plug_xtask::main_with_args("cargo xtask", prepared_args)?;
 
     if is_bundle {
         #[cfg(target_os = "windows")]
-        bundle_windows_lgpl_ffmpeg(&args)?;
+        bundle_windows_lgpl_ffmpeg(&raw_args)?;
     }
 
     Ok(())
 }
 
+/// Strips custom `--no-standalone` before forwarding args to `nice_plug_xtask` and adds
+/// `--no-default-features` when needed so `cpal` and `video-player-standalone` are skipped.
+fn prepare_xtask_args(raw_args: &[String]) -> Vec<String> {
+    let is_bundle = raw_args.first().map(String::as_str) == Some("bundle");
+    let mut has_no_standalone = false;
+    let mut has_no_default_or_lib = false;
+    let mut prepared = Vec::with_capacity(raw_args.len() + 1);
+
+    for arg in raw_args {
+        if arg == "--no-standalone" {
+            has_no_standalone = true;
+            continue;
+        }
+        if arg == "--no-default-features" || arg == "--lib" {
+            has_no_default_or_lib = true;
+        }
+        prepared.push(arg.clone());
+    }
+
+    if is_bundle && has_no_standalone && !has_no_default_or_lib {
+        prepared.push("--no-default-features".to_owned());
+    }
+
+    prepared
+}
+
 #[cfg(target_os = "windows")]
 struct BundleOptions<'a> {
     bundles_plugin: bool,
+    include_standalone: bool,
     profile_dir: &'a str,
     cargo_profile: Option<&'a str>,
     target_triple: Option<&'a str>,
@@ -46,6 +74,7 @@ fn parse_bundle_options(args: &[String]) -> BundleOptions<'_> {
     let mut target_triple: Option<&str> = None;
     let mut has_explicit_package_flag = false;
     let mut bundles_plugin = false;
+    let mut disable_standalone = false;
 
     let mut i = 1_usize; // skip leading "bundle"
     while i < args.len() {
@@ -65,6 +94,9 @@ fn parse_bundle_options(args: &[String]) -> BundleOptions<'_> {
                 if a.strip_prefix("--package=") == Some(PLUGIN_PACKAGE) {
                     bundles_plugin = true;
                 }
+            }
+            "--no-standalone" | "--no-default-features" | "--lib" => {
+                disable_standalone = true;
             }
             "--release" => {
                 profile_dir = "release";
@@ -103,6 +135,7 @@ fn parse_bundle_options(args: &[String]) -> BundleOptions<'_> {
 
     BundleOptions {
         bundles_plugin,
+        include_standalone: bundles_plugin && !disable_standalone,
         profile_dir,
         cargo_profile,
         target_triple,
@@ -185,7 +218,8 @@ fn bundle_windows_lgpl_ffmpeg(args: &[String]) -> anyhow::Result<()> {
     audit_no_gpl_dlls(&bundled_root)?;
 
     let opts = parse_bundle_options(args);
-    if opts.bundles_plugin {
+    let dst_exe = bundled_root.join(BUNDLED_STANDALONE_EXE);
+    if opts.bundles_plugin && opts.include_standalone {
         build_standalone_binary(&opts)?;
         let mut src_exe = PathBuf::from("target");
         if let Some(triple) = opts.target_triple {
@@ -199,7 +233,6 @@ fn bundle_windows_lgpl_ffmpeg(args: &[String]) -> anyhow::Result<()> {
                 src_exe.display()
             );
         }
-        let dst_exe = bundled_root.join(BUNDLED_STANDALONE_EXE);
         fs::copy(&src_exe, &dst_exe).with_context(|| {
             format!(
                 "Failed copying standalone binary {} to {}",
@@ -208,6 +241,13 @@ fn bundle_windows_lgpl_ffmpeg(args: &[String]) -> anyhow::Result<()> {
             )
         })?;
         eprintln!("Bundled standalone executable into '{}'", dst_exe.display());
+    } else if opts.bundles_plugin && dst_exe.is_file() {
+        fs::remove_file(&dst_exe).with_context(|| {
+            format!(
+                "Failed removing stale standalone executable '{}'",
+                dst_exe.display()
+            )
+        })?;
     }
 
     let vst3_arch_dir = bundled_root
@@ -331,4 +371,71 @@ fn check_not_gpl(dll_name: &str, dir: &Path) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_owned()).collect()
+    }
+
+    #[test]
+    fn prepare_xtask_args_strips_no_standalone_and_disables_default_features() {
+        let prepared = prepare_xtask_args(&s(&[
+            "bundle",
+            "video-player-vst3",
+            "--release",
+            "--no-standalone",
+        ]));
+        assert_eq!(
+            prepared,
+            s(&[
+                "bundle",
+                "video-player-vst3",
+                "--release",
+                "--no-default-features",
+            ])
+        );
+
+        let already_disabled = prepare_xtask_args(&s(&[
+            "bundle",
+            "video-player-vst3",
+            "--no-standalone",
+            "--no-default-features",
+        ]));
+        assert_eq!(
+            already_disabled,
+            s(&["bundle", "video-player-vst3", "--no-default-features"])
+        );
+
+        let untouched = prepare_xtask_args(&s(&["bundle", "video-player-vst3", "--release"]));
+        assert_eq!(untouched, s(&["bundle", "video-player-vst3", "--release"]));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn parse_bundle_options_handles_standalone_flags() {
+        let default_args = s(&["bundle", "video-player-vst3", "--release"]);
+        let default_opts = parse_bundle_options(&default_args);
+        assert!(default_opts.bundles_plugin);
+        assert!(default_opts.include_standalone);
+        assert_eq!(default_opts.profile_dir, "release");
+
+        let no_standalone_args = s(&[
+            "bundle",
+            "video-player-vst3",
+            "--release",
+            "--no-standalone",
+        ]);
+        let no_standalone = parse_bundle_options(&no_standalone_args);
+        assert!(no_standalone.bundles_plugin);
+        assert!(!no_standalone.include_standalone);
+
+        let no_default_args = s(&["bundle", "-p", "video-player-vst3", "--no-default-features"]);
+        let no_default = parse_bundle_options(&no_default_args);
+        assert!(no_default.bundles_plugin);
+        assert!(!no_default.include_standalone);
+    }
 }

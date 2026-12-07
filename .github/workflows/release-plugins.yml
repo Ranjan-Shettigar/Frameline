@@ -1,0 +1,175 @@
+name: Release Windows Plugins (VST3 & CLAP)
+
+on:
+  push:
+    tags:
+      - '*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-plugins-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows-plugins:
+    name: Windows x64 VST3 & CLAP (${{ github.ref_name }})
+    runs-on: windows-latest
+    timeout-minutes: 35
+
+    env:
+      CARGO_TERM_COLOR: always
+      FFMPEG_DIR: C:\dev\ffmpeg-lgpl-trimmed
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate LLVM / libclang
+        shell: pwsh
+        run: |
+          $candidates = @(
+            $env:LIBCLANG_PATH,
+            (Join-Path $env:ProgramFiles "LLVM\bin"),
+            (Join-Path ${env:ProgramFiles(x86)} "LLVM\bin"),
+            "C:\Program Files\LLVM\bin"
+          ) | Where-Object { $_ -and (Test-Path (Join-Path $_ "libclang.dll")) }
+
+          $llvmBin = $candidates | Select-Object -First 1
+          if (-not $llvmBin) {
+            Write-Host "libclang.dll not preinstalled; installing LLVM via Chocolatey..."
+            choco install llvm -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to install LLVM via Chocolatey."
+            }
+            $llvmBin = "C:\Program Files\LLVM\bin"
+            if (-not (Test-Path (Join-Path $llvmBin "libclang.dll"))) {
+              throw "LLVM installed but libclang.dll not found under '$llvmBin'."
+            }
+          }
+
+          Write-Host "Using LIBCLANG_PATH=$llvmBin"
+          "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Cache trimmed LGPL FFmpeg SDK
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\dev\ffmpeg-lgpl-trimmed
+          key: ffmpeg-lgpl-trimmed-win64-n9.1-${{ hashFiles('scripts/build-ffmpeg-lgpl-trimmed.ps1') }}
+
+      - name: Set up MSYS2 for FFmpeg build
+        id: msys2
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          path-type: minimal
+          install: make diffutils mingw-w64-x86_64-gcc mingw-w64-x86_64-winpthreads mingw-w64-x86_64-nasm
+
+      - name: Build trimmed LGPL FFmpeg SDK
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          & .\scripts\build-ffmpeg-lgpl-trimmed.ps1 `
+            -OutputDir "C:\dev\ffmpeg-lgpl-trimmed" `
+            -MsysRoot "${{ steps.msys2.outputs.msys2-location }}"
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build and bundle VST3 & CLAP (without standalone)
+        shell: pwsh
+        run: cargo xtask bundle video-player-vst3 --release --no-standalone
+
+      - name: Verify plugin bundles and LGPL compliance
+        shell: pwsh
+        run: |
+          $bundled = Join-Path $PWD "target\bundled"
+          $vst3Bin = Join-Path $bundled "Frameline.vst3\Contents\x86_64-win\Frameline.vst3"
+          $clapBin = Join-Path $bundled "Frameline.clap"
+          $standaloneExe = Join-Path $bundled "Frameline.exe"
+
+          if (-not (Test-Path $vst3Bin)) {
+            throw "Missing VST3 plugin binary at '$vst3Bin'."
+          }
+          if (-not (Test-Path $clapBin)) {
+            throw "Missing CLAP plugin binary at '$clapBin'."
+          }
+          if (Test-Path $standaloneExe) {
+            throw "Unexpected standalone binary '$standaloneExe' was produced."
+          }
+
+          $vst3Dir = Split-Path $vst3Bin -Parent
+          foreach ($dir in @($vst3Dir, $bundled)) {
+            $licenseFile = Join-Path $dir "FFMPEG-LGPL-LICENSE.txt"
+            if (-not (Test-Path $licenseFile)) {
+              throw "Missing LGPL license file at '$licenseFile'."
+            }
+            foreach ($prefix in @("avutil-", "swresample-", "swscale-", "avcodec-", "avformat-")) {
+              $dll = Get-ChildItem -Path $dir -Filter "${prefix}*.dll" | Select-Object -First 1
+              if (-not $dll) {
+                throw "Missing required FFmpeg DLL '${prefix}*.dll' in '$dir'."
+              }
+            }
+          }
+
+          Get-ChildItem -Path $bundled -Recurse -File |
+            Select-Object FullName, Length |
+            Format-Table -AutoSize
+
+      - name: Package VST3 & CLAP release archives
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $bundled = Join-Path $PWD "target\bundled"
+          $dist = Join-Path $PWD "dist"
+          $staging = Join-Path $PWD "dist\_staging_clap"
+
+          New-Item -ItemType Directory -Path $dist -Force | Out-Null
+          New-Item -ItemType Directory -Path (Join-Path $staging "Frameline") -Force | Out-Null
+
+          $vst3Zip = Join-Path $dist "Frameline-$tag-win64-vst3.zip"
+          Compress-Archive `
+            -Path (Join-Path $bundled "Frameline.vst3") `
+            -DestinationPath $vst3Zip `
+            -CompressionLevel Optimal `
+            -Force
+
+          $clapItems = @(
+            (Join-Path $bundled "Frameline.clap"),
+            (Join-Path $bundled "FFMPEG-LGPL-LICENSE.txt")
+          ) + (Get-ChildItem -Path $bundled -Filter "*.dll" | ForEach-Object { $_.FullName })
+
+          Copy-Item -Path $clapItems -Destination (Join-Path $staging "Frameline") -Force
+
+          $clapZip = Join-Path $dist "Frameline-$tag-win64-clap.zip"
+          Compress-Archive `
+            -Path (Join-Path $staging "Frameline") `
+            -DestinationPath $clapZip `
+            -CompressionLevel Optimal `
+            -Force
+
+          Remove-Item -Path $staging -Recurse -Force
+          Get-ChildItem -Path $dist -Filter "*.zip" | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: frameline-win64-plugins-${{ github.ref_name }}
+          path: dist/*.zip
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          generate_release_notes: true
