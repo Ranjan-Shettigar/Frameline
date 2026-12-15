@@ -1071,6 +1071,75 @@ fn worker_rejects_directory_path_without_panicking() {
     assert_eq!(target.pending_loads(), 0);
 }
 
+#[test]
+fn decodes_av1_10bit_with_hw_to_sw_libdav1d_fallback() {
+    let dir = TempDirGuard::new("av1_10bit");
+    let mp4 = dir.path().join("av1_10bit.mp4");
+    let ffmpeg = find_ffmpeg_cli();
+    let status = Command::new(&ffmpeg)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=0.25:size=64x64:rate=24",
+            "-an",
+            "-c:v",
+            "libaom-av1",
+            "-cpu-used",
+            "8",
+            "-usage",
+            "realtime",
+            "-pix_fmt",
+            "yuv420p10le",
+        ])
+        .arg(&mp4)
+        .status()
+        .expect("run ffmpeg CLI to synthesize 10-bit AV1 mp4");
+    assert!(status.success(), "AV1 fixture generation failed");
+
+    let rate_48k = SampleRate::new(48_000).unwrap();
+    let mut dec = MediaDecoder::open(&mp4, rate_48k, (320, 240)).expect("open AV1 mp4");
+    assert_eq!(dec.metadata().video_codec, "av1");
+
+    let mut video_out = Vec::new();
+    let mut audio_out = Vec::new();
+    let mut recycle = Vec::new();
+    for _ in 0..8 {
+        let more = dec
+            .decode_next_batch(&mut video_out, &mut recycle, &mut audio_out)
+            .expect("AV1 decode_next_batch must fall back cleanly to libdav1d instead of ENOSYS");
+        if !video_out.is_empty() || !more {
+            break;
+        }
+    }
+    assert!(
+        !video_out.is_empty(),
+        "expected at least one decoded AV1 video frame"
+    );
+    for vf in video_out.drain(..) {
+        assert!(!vf.data.is_empty());
+        seek_dec_recycle_unused(&mut recycle, vf.data);
+    }
+
+    let (mut frame_pub, mut frame_rx) = create_frame_channel();
+    let landed = dec
+        .seek_and_land(
+            Seconds::ZERO,
+            TimelineEpoch::INITIAL.next(),
+            false,
+            &mut frame_pub,
+            &mut audio_out,
+            &mut recycle,
+        )
+        .expect("seek(0.0) on AV1 10-bit clip")
+        .expect("landed opening AV1 frame");
+    assert!(landed < 0.10, "expected opening frame, got {landed:.3}s");
+    assert!(frame_rx.poll_latest().is_some());
+}
+
 fn seek_dec_recycle_unused(pool: &mut Vec<Vec<u8>>, buf: Vec<u8>) {
     video_player_media::decoder::recycle_buffer(pool, buf);
 }

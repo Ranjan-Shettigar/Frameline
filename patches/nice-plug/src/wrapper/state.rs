@@ -180,6 +180,7 @@ pub(crate) unsafe fn deserialize_object<P: Plugin>(
                     }
                 }
                 (param_ptr, param_value) => {
+                    let _ = (param_ptr, param_value);
                     #[cfg(debug_assertions)]
                     crate::nice_warn!(
                         "Invalid serialized value {:?} for parameter \"{}\" ({:?})",

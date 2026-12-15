@@ -63,7 +63,7 @@ $demuxers = @(
 
 $decoders = @(
     # Video codecs
-    "h264", "hevc", "av1", "vp8", "vp9", "mpeg4", "mpeg2video", "mpeg1video",
+    "h264", "hevc", "av1", "libdav1d", "vp8", "vp9", "mpeg4", "mpeg2video", "mpeg1video",
     "msmpeg4v3", "wmv3", "vc1", "prores", "dnxhd", "mjpeg", "ffv1",
     "png", "rawvideo", "huffyuv", "utvideo", "hap", "cinepak",
     # Audio codecs
@@ -101,6 +101,23 @@ cd "$msysSrc/.build-win64-lgpl-trimmed"
 rm -rf "$msysOut"
 mkdir -p "$msysOut"
 
+# Force pkg-config to resolve static libdav1d.a (BSD-2-Clause) so zero extra DLLs are needed.
+STATIC_PC_DIR="$msysSrc/.build-win64-lgpl-trimmed/static-pkgconfig"
+mkdir -p "`$STATIC_PC_DIR"
+DAV1D_VER=`$(pkg-config --modversion dav1d)
+cat > "`$STATIC_PC_DIR/dav1d.pc" <<EOF
+prefix=/mingw64
+includedir=/mingw64/include
+libdir=/mingw64/lib
+
+Name: libdav1d
+Description: AV1 decoding library (static)
+Version: `$DAV1D_VER
+Libs: -L/mingw64/lib -Wl,-Bstatic -l:libdav1d.a -Wl,-Bdynamic
+Cflags: -I/mingw64/include
+EOF
+export PKG_CONFIG_PATH="`$STATIC_PC_DIR:`${PKG_CONFIG_PATH:-}"
+
 ../configure \
   --prefix="$msysOut" \
   --arch=x86_64 \
@@ -119,6 +136,7 @@ mkdir -p "$msysOut"
   --enable-w32threads \
   --disable-pthreads \
   --enable-d3d11va \
+  --enable-libdav1d \
   --disable-everything \
   --enable-protocol=file \
   --enable-demuxer="$demuxers" \
@@ -186,7 +204,7 @@ for d in "$MSYS_OUT"/bin/*.dll; do
   echo "=== $(basename "$d") ==="
   deps=$(objdump -p "$d" | grep -i "DLL Name:" || true)
   echo "$deps"
-  if echo "$deps" | grep -Eiq "libwinpthread|libgcc|libstdc\+\+|zlib1|iconv|x264|x265|xvid"; then
+  if echo "$deps" | grep -Eiq "libwinpthread|libgcc|libstdc\+\+|libssp|zlib1|iconv|libdav1d|x264|x265|xvid"; then
     echo "ERROR: unexpected non-system/GPL DLL dependency in $d" >&2
     exit 1
   fi

@@ -111,6 +111,8 @@ pub struct MediaDecoder {
     stream_start_sec: f64,
     last_video_pts_sec: Option<f64>,
     last_skipped_video_pts: Option<f64>,
+    last_seek_target_sec: f64,
+    packets_since_seek: u32,
     pending_video_packets: VecDeque<Packet>,
     pending_audio_packets: VecDeque<Packet>,
     demux_eof: bool,
@@ -166,9 +168,7 @@ impl MediaDecoder {
         let video_time_base = video_stream.time_base();
         let video_params = video_stream.parameters();
         let found_codec = codec::decoder::find(video_params.id());
-        let video_codec = found_codec
-            .map(|c| c.name().to_string())
-            .unwrap_or_else(|| format!("{:?}", video_params.id()));
+        let video_codec = canonical_codec_name(video_params.id(), found_codec);
 
         let avg_rate = video_stream.avg_frame_rate();
         let r_rate = video_stream.rate();
@@ -319,6 +319,8 @@ impl MediaDecoder {
             stream_start_sec,
             last_video_pts_sec: None,
             last_skipped_video_pts: None,
+            last_seek_target_sec: 0.0,
+            packets_since_seek: 0,
             pending_video_packets: VecDeque::new(),
             pending_audio_packets: VecDeque::new(),
             demux_eof: false,
@@ -468,6 +470,8 @@ impl MediaDecoder {
         self.audio_trim_before_sec = Some(target.as_f64());
         self.next_audio_pts_samples = None;
         self.last_video_pts_sec = None;
+        self.last_seek_target_sec = target.as_f64();
+        self.packets_since_seek = 0;
         self.pending_video_packets.clear();
         self.pending_audio_packets.clear();
         self.demux_eof = false;
@@ -1093,6 +1097,7 @@ impl MediaDecoder {
         let mut retried_after_sw_fallback = false;
         loop {
             let mut batch_res = Ok(());
+            self.packets_since_seek = self.packets_since_seek.saturating_add(1);
             for _ in 0..MAX_SEND_EAGAIN_RETRIES {
                 match self.video_decoder.send_packet(packet) {
                     Ok(()) => {
@@ -1158,6 +1163,10 @@ impl MediaDecoder {
         self.scaler_src = None;
         if let Some(last_pts) = self.last_video_pts_sec {
             let _ = self.seek(Seconds::clamped(last_pts));
+            Ok(true)
+        } else if self.packets_since_seek > 1 {
+            // Rewind to the active seek anchor if HW decoder already consumed earlier keyframe packets.
+            let _ = self.seek(Seconds::clamped(self.last_seek_target_sec));
             Ok(true)
         } else {
             Ok(false)
@@ -1842,13 +1851,47 @@ unsafe extern "C" fn hw_get_format(
     pick.unwrap_or(ffi::AVPixelFormat::AV_PIX_FMT_NONE)
 }
 
+fn canonical_codec_name(codec_id: codec::Id, found_codec: Option<ffmpeg_next::Codec>) -> String {
+    if codec_id == codec::Id::AV1 {
+        return "av1".to_owned();
+    }
+    found_codec
+        .map(|c| c.name().to_string())
+        .unwrap_or_else(|| format!("{codec_id:?}"))
+}
+
+fn select_hw_video_decoder(
+    codec_id: codec::Id,
+    found_codec: Option<ffmpeg_next::Codec>,
+) -> Option<ffmpeg_next::Codec> {
+    if codec_id == codec::Id::AV1 {
+        // `avcodec_find_decoder(AV_CODEC_ID_AV1)` picks `libdav1d` first when enabled; explicitly
+        // check FFmpeg's `av1` wrapper when probing HW backends so supported GPUs still get D3D11VA.
+        return codec::decoder::find_by_name("av1").or(found_codec);
+    }
+    found_codec
+}
+
+fn select_software_video_decoder(
+    codec_id: codec::Id,
+    found_codec: Option<ffmpeg_next::Codec>,
+) -> Option<ffmpeg_next::Codec> {
+    if codec_id == codec::Id::AV1 {
+        // FFmpeg's built-in `av1` decoder cannot decode in software (returns ENOSYS without HW).
+        return codec::decoder::find_by_name("libdav1d")
+            .or_else(|| codec::decoder::find_by_name("libaom-av1"))
+            .or(found_codec);
+    }
+    found_codec
+}
+
 fn open_video_decoder(
     video_params: &codec::Parameters,
     found_codec: Option<ffmpeg_next::Codec>,
     video_time_base: Rational,
     allow_hw: bool,
 ) -> Result<(decoder::Video, Option<&'static str>), MediaError> {
-    if allow_hw && let Some(codec) = found_codec {
+    if allow_hw && let Some(codec) = select_hw_video_decoder(video_params.id(), found_codec) {
         for &candidate in hw_backend_candidates() {
             if !codec_supports_hw_candidate(codec, candidate) {
                 continue;
@@ -1920,14 +1963,17 @@ fn open_video_decoder(
     let mut video_threading = codec::threading::Config::count(decode_threads);
     video_threading.kind = codec::threading::Type::Frame;
     video_ctx.set_threading(video_threading);
-    let mut video_decoder =
-        video_ctx
-            .decoder()
-            .video()
-            .map_err(|source| MediaError::UnsupportedOrCorruptStream {
-                context: "video decoder",
-                source,
-            })?;
+    let sw_codec = select_software_video_decoder(video_params.id(), found_codec);
+    let decoder_builder = video_ctx.decoder();
+    let mut video_decoder = if let Some(codec) = sw_codec {
+        decoder_builder.open_as(codec).and_then(|o| o.video())
+    } else {
+        decoder_builder.video()
+    }
+    .map_err(|source| MediaError::UnsupportedOrCorruptStream {
+        context: "video decoder",
+        source,
+    })?;
     video_decoder.set_packet_time_base(video_time_base);
     Ok((video_decoder, None))
 }
